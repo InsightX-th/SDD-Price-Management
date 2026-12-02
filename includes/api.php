@@ -79,6 +79,7 @@ final class API {
             ['/events/(?P<id>[1-9][0-9]{0,17})/rollback-preview', 'POST', static fn($r) => is_wp_error($rate=Bulk::rate())?$rate:Bulk::rollbackPreview($r->get_url_params()['id'],$r->get_json_params()), 'sdd_rollback'],
             ['/products/(?P<id>[1-9][0-9]{0,17})', 'GET', static fn($r) => Catalog::product((int)$r->get_url_params()['id']), 'sdd_view_products'],
             ['/products', 'GET', static fn($r) => Catalog::products($r->get_query_params()), 'sdd_view_products'],
+            ['/product-counts', 'GET', static fn($r) => Catalog::counts($r->get_query_params()), 'sdd_view_products'],
             ['/workspace-sync', 'POST', static fn($r) => WorkspaceSync::read($r->get_json_params()), 'sdd_view_products'],
             ['/promotion-articles', 'GET', static fn() => Catalog::promotionArticles(), 'sdd_view_products'],
             ['/products/(?P<id>[1-9][0-9]{0,17})/variations', 'GET', static fn($r) => Catalog::variations((int)$r->get_url_params()['id'], $r->get_query_params()), 'sdd_view_products'],

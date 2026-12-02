@@ -6,14 +6,34 @@ const source = fs.readFileSync(path.join(__dirname, '../assets/app.js'), 'utf8')
 const client = source.slice(source.indexOf('class ApiError'), source.indexOf('const datePart='));
 const json = (data, status=200, nonce) => new Response(JSON.stringify(data), {status, headers:nonce?{'X-WP-Nonce':nonce}:{}});
 const html = status => new Response('<!DOCTYPE html><title>Access denied</title>', {status});
-function setup(handler) {
+function setup(handler,timers={}) {
  const calls=[], events=[];
- const context = vm.createContext({cfg:{api:'/wp-json/sdd/v1/',ajax:'/wp-admin/admin-ajax.php',nonce:'old',userId:7},AbortController,FormData,setTimeout,clearTimeout,CustomEvent:class {constructor(type,options){this.type=type;this.detail=options.detail;}},window:{dispatchEvent:e=>events.push(e)},fetch:async(url,options)=>{calls.push({url,options});return handler(url,options,calls.length);}});
+ const context = vm.createContext({cfg:{api:'/wp-json/sdd/v1/',ajax:'/wp-admin/admin-ajax.php',nonce:'old',userId:7},AbortController,FormData,setTimeout,clearTimeout,...timers,CustomEvent:class {constructor(type,options){this.type=type;this.detail=options.detail;}},window:{dispatchEvent:e=>events.push(e)},fetch:async(url,options)=>{calls.push({url,options});return handler(url,options,calls.length);}});
  vm.runInContext("let nonce=cfg.nonce;\n"+client+"\nthis.client={api,renewNonce,reconnect:async()=>{await renewNonce();connectionError=null;}}",context);
  return {...context.client,calls,events};
 }
 const tests=[];
 const test=(name,fn)=>tests.push([name,fn]);
+test('catalog reads wait up to 90 seconds and distinguish timeout from network loss',async()=>{
+ let expire,delay,cleared=false;
+ const s=setup((url,options)=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('aborted')))),{setTimeout:(fn,ms)=>{expire=fn;delay=ms;return 42;},clearTimeout:id=>{cleared=id===42;}});
+ const pending=s.api('products?include_counts=0');assert.equal(delay,90000);assert.equal(s.calls[0].options.signal.aborted,false);
+ expire();await assert.rejects(pending,e=>e.code==='request_timeout'&&/นานเกินกำหนด/.test(e.message));
+ assert.equal(cleared,true);assert.equal(s.events.length,0);assert.equal(s.calls.length,1);
+});
+test('writes retain their existing timeout and unknown-result behavior',async()=>{
+ let expire,delay;
+ const s=setup((url,options)=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('aborted')))),{setTimeout:(fn,ms)=>{expire=fn;delay=ms;return 1;},clearTimeout:()=>{}});
+ const pending=s.api('products/1/field',{operation_id:'same'});assert.equal(delay,15000);
+ expire();await assert.rejects(pending,e=>e.code==='operation_unknown');assert.equal(s.calls.length,1);
+});
+test('changing catalog filters can cancel an obsolete read before its timeout',async()=>{
+ let cleared=false;
+ const controller=new AbortController();
+ const s=setup((url,options)=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('aborted')))),{setTimeout:()=>42,clearTimeout:id=>{cleared=id===42;}});
+ const pending=s.api('products?search=old',undefined,true,controller.signal);controller.abort();
+ await assert.rejects(pending);assert.equal(s.calls[0].options.signal.aborted,true);assert.equal(cleared,true);assert.equal(s.events.length,0);
+});
 test('CSV preview sends multipart data and lets the browser add its boundary',async()=>{
  const file=new FormData();file.append('file',new Blob(['product_name,sale_price,starts_at,ends_at']),'promo.csv');
  const s=setup((url,options)=>{

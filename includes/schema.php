@@ -3,6 +3,7 @@ declare(strict_types=1);
 namespace SDD;
 final class Schema {
     public const VERSION = '5';
+    private static bool $structureReady = false;
     public static function table(string $name): string {
         global $wpdb;
         if (!in_array($name, ['events', 'field_state', 'operations', 'operation_items', 'temporary_sales', 'publications', 'feed_state', 'external_observations'], true)) { throw new \InvalidArgumentException('Table identifier.'); }
@@ -127,9 +128,11 @@ final class Schema {
         ];
     }
     public static function activate(): void {
+        self::$structureReady = false;
         if (is_multisite()) { wp_die(esc_html__('รุ่นนี้ยังไม่รองรับ multisite', 'sdd-stock-price')); }
         require_once ABSPATH . 'wp-admin/includes/upgrade.php';
         foreach (self::definitions() as $sql) { dbDelta($sql); }
+        self::$structureReady = false;
         if (self::ready(false)) { update_option('sdd_schema_version', self::VERSION, false); }
         self::grantRoleCapabilities();
         add_option('sdd_settings', ['brand_ids' => [], 'confirmation_mode' => 'always', 'write_stop' => true, 'local_ack' => false], '', false);
@@ -156,6 +159,8 @@ final class Schema {
     public static function ready(bool $version = true): bool {
         global $wpdb;
         if ($version && get_option('sdd_schema_version') !== self::VERSION) { return false; }
+        // Reuse successful structural checks only within this PHP request.
+        if (self::$structureReady) { return true; }
         foreach (self::definitions() as $name => $sql) {
             $table = self::table($name);
             $engine = $wpdb->get_var($wpdb->prepare('SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s', $table));
@@ -175,6 +180,6 @@ final class Schema {
         foreach ([$wpdb->posts, $wpdb->postmeta, $wpdb->options, $wpdb->prefix . 'wc_product_meta_lookup'] as $table) {
             if ($wpdb->get_var($wpdb->prepare('SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s', $table)) !== 'InnoDB') { return false; }
         }
-        return true;
+        return self::$structureReady = true;
     }
 }

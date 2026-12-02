@@ -337,10 +337,8 @@ final class Catalog {
         }
         return implode(' AND ',$where);
     }
-    public static function products(array $input): array|\WP_Error {
-        global $wpdb; $q=self::query($input);if(is_wp_error($q)){return $q;} $tax=self::taxonomy($input,'p');if(is_wp_error($tax)){return $tax;}
-        $base=self::scope('p');$sql=self::productWhere($q,$tax);$access=self::access();
-        $count=(int)$wpdb->get_var("SELECT COUNT(*) FROM $wpdb->posts p WHERE $base");
+    private static function tabCounts(array $input,array $q,array $tax): array {
+        global $wpdb;
         $tabCounts=[];
         if(Schema::ready()){
             $columns=[];
@@ -353,6 +351,20 @@ final class Catalog {
             }
             $tabCounts=array_map('intval',$wpdb->get_row('SELECT '.implode(',',$columns),ARRAY_A)??[]);
         }
+        return $tabCounts;
+    }
+    public static function counts(array $input): array|\WP_Error {
+        $q=self::query($input);if(is_wp_error($q)){return $q;}
+        $tax=self::taxonomy($input,'p');if(is_wp_error($tax)){return $tax;}
+        return ['tab_counts'=>self::tabCounts($input,$q,$tax)];
+    }
+    public static function products(array $input): array|\WP_Error {
+        global $wpdb; $q=self::query($input);if(is_wp_error($q)){return $q;} $tax=self::taxonomy($input,'p');if(is_wp_error($tax)){return $tax;}
+        if(isset($input['include_counts'])&&!in_array($input['include_counts'],['0','1'],true)){return API::error('invalid_query','ตัวเลือกโหลดจำนวนไม่ถูกต้อง',400);}
+        $base=self::scope('p');$sql=self::productWhere($q,$tax);$access=self::access();
+        $count=(int)$wpdb->get_var("SELECT COUNT(*) FROM $wpdb->posts p WHERE $base");
+        // Older clients keep their combined response; the catalog UI loads other tabs later.
+        $tabCounts=($input['include_counts']??'1')==='1'?self::tabCounts($input,$q,$tax):[];
         $total=$tabCounts[$q['scope']]??(int)$wpdb->get_var("SELECT COUNT(*) FROM $wpdb->posts p WHERE $sql");
         $exactSku = null;
         if ($q['search'] !== '' && $q['scope'] === 'all' && !$tax && $q['status'] === '' && $q['promotion'] === '' && $q['source'] === '') {
