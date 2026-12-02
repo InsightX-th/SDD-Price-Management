@@ -377,21 +377,23 @@ async function renewNonce(){
  })();
  try{return await nonceRefreshPromise;}finally{nonceRefreshPromise=null;}
 }
-async function api(path, body, retry=true) {
+async function api(path, body, retry=true, signal) {
  if(connectionError)throw connectionError;
  const multipart=typeof FormData!=='undefined'&&body instanceof FormData;
- const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000),sentNonce=nonce;
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),body===undefined?90000:15000),sentNonce=nonce;
+ const abort=()=>controller.abort();
+ if(signal?.aborted)abort();else signal?.addEventListener('abort',abort,{once:true});
  let response,data;
  try{
   response=await fetch(cfg.api+path,{method:body===undefined?'GET':'POST',credentials:'same-origin',cache:'no-store',headers:{'X-WP-Nonce':sentNonce,...(multipart?{}:{'Content-Type':'application/json'})},body:multipart?body:body===undefined?undefined:JSON.stringify(body),signal:controller.signal});
   data=await responseJSON(response,body!==undefined&&!(multipart&&path==='promotion-import'));
- }catch(e){if([401,403].includes(e.status))pauseConnection(e);if(e instanceof ApiError)throw e;const write=body!==undefined&&!(multipart&&path==='promotion-import');throw new ApiError({code:write?'operation_unknown':'network_unavailable',message:write?'ยังไม่ได้รับผลบันทึก กรุณาตรวจสถานะคำสั่งเดิมก่อนทำต่อ':'เชื่อมต่อไม่สำเร็จหรือใช้เวลานานเกินไป กรุณากดรีเฟรชเพื่อลองอีกครั้ง'},0);}
- finally{clearTimeout(timer);}
+ }catch(e){if([401,403].includes(e.status))pauseConnection(e);if(e instanceof ApiError)throw e;const write=body!==undefined&&!(multipart&&path==='promotion-import'),timedOut=controller.signal.aborted;throw new ApiError({code:write?'operation_unknown':timedOut?'request_timeout':'network_unavailable',message:write?'ยังไม่ได้รับผลบันทึก กรุณาตรวจสถานะคำสั่งเดิมก่อนทำต่อ':timedOut?'โหลดข้อมูลนานเกินกำหนด กรุณากดรีเฟรชเพื่อลองอีกครั้ง':'เชื่อมต่อไม่สำเร็จหรือใช้เวลานานเกินไป กรุณากดรีเฟรชเพื่อลองอีกครั้ง'},0);}
+ finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);}
  if(!response.ok){
   // Only WordPress's explicit nonce rejection proves a write was not executed.
   if(response.status===403&&data.code==='rest_cookie_invalid_nonce'&&retry){
    try{if(nonce===sentNonce)await renewNonce();}catch(e){pauseConnection(e);throw e;}
-   return api(path,body,false);
+   return api(path,body,false,signal);
   }
   const error=new ApiError(data,response.status);
   if(response.status===401||data.code==='rest_cookie_invalid_nonce'||(response.status===403&&typeof data.code!=='string'))pauseConnection(error);
@@ -2071,7 +2073,19 @@ function App(){
  const catalogWrite=useRef(null);
  catalogWrite.current=resultsMatch&&!loading&&!error?catalogKey:null;
  const canWriteCatalog=()=>catalogWrite.current===catalogKey;
- useEffect(()=>{const g=++generation.current;setLoading(true);api('products?'+catalogKey).then(r=>{if(g===generation.current){setData({...r,queryKey:catalogKey});setError('');}}).catch(e=>{if(g===generation.current){setError(e.message);if(e.status===401||e.code==='rest_cookie_invalid_nonce')setSession(true);}}).finally(()=>{if(g===generation.current)setLoading(false);});},[catalogKey,tick]);
+ useEffect(()=>{
+  const g=++generation.current;let live=true;const current=()=>live&&g===generation.current,controller=new AbortController();
+  setLoading(true);
+  api('products?'+catalogKey+'&include_counts=0',undefined,true,controller.signal).then(r=>{
+   if(!current())return;
+   setData({...r,tab_counts:{[scope]:r.total},counts_loading:true,queryKey:catalogKey});setError('');setLoading(false);
+   // Counts never block the product table or turn a successful list into an error.
+   api('product-counts?'+catalogKey,undefined,true,controller.signal).then(counts=>{
+    if(current())setData(d=>({...d,tab_counts:counts.tab_counts,counts_loading:false}));
+   }).catch(()=>{if(current())setData(d=>({...d,counts_loading:false}));});
+  }).catch(e=>{if(current()){setError(e.message);if(e.status===401||e.code==='rest_cookie_invalid_nonce')setSession(true);}}).finally(()=>{if(current())setLoading(false);});
+  return()=>{live=false;controller.abort();};
+ },[catalogKey,tick]);
  useEffect(()=>{const handler=e=>{if([...drafts.values(),...promoDrafts.values()].some(d=>d.state!=='clean')){e.preventDefault();e.returnValue='';}};window.addEventListener('beforeunload',handler);return()=>window.removeEventListener('beforeunload',handler);},[]);
  async function refreshSession(){try{await renewNonce();connectionError=null;setSession(false);setError('');setSyncMessage('');setTick(t=>t+1);}catch(e){setSession(true);setError(e.message);}}
  function saved(id,field,value,revision,result){
@@ -2123,7 +2137,7 @@ function App(){
   h('div',{className:'sdd-workspace-heading-actions'},h('div',{className:'sdd-workspace-total'},h('span',null,'สินค้าในระบบ'),h('strong',null,loading?'…':data.catalog_total.toLocaleString('th-TH')),h('small',null,'ไม่นับตัวเลือกย่อย')),cfg.canImportPromotions&&h('button',{type:'button',id:'sdd-import-trigger','aria-label':'นำเข้าโปรจาก CSV',className:'sdd-secondary sdd-workspace-import',onClick:()=>setCatalogImport(true)},h('span',{className:'sdd-import-label-desktop'},'นำเข้าโปรจาก CSV'),h('span',{className:'sdd-import-label-mobile','aria-hidden':true},'นำเข้า CSV')))),
  bulkOpenError&&h('p',{role:'alert',className:'sdd-error'},bulkOpenError),
  cfg.canBulk&&h('div',{className:'sdd-import-actions sdd-catalog-bulk-actions'},h('button',{id:'sdd-bulk-trigger',type:'button',onClick:openBulk},'แก้ราคาหลายรายการ · '+bulkSelection.size+' ที่เลือก'),bulkSelection.size>0&&h('button',{type:'button',onClick:()=>{setBulkOpenError('');setBulkSelection(new Map());}},'ล้างรายการที่เลือก')),
- h(CatalogTabs,{scope,counts:data.tab_counts,loading,onChange:id=>{setScope(id);setPromotion('');setPage(1);setPromoId(null);}}),
+ h(CatalogTabs,{scope,counts:resultsMatch?data.tab_counts:null,loading:loading||!!data.counts_loading,onChange:id=>{setScope(id);setPromotion('');setPage(1);setPromoId(null);}}),
  h('small',{className:'sdd-catalog-tabs-hint'},'เลื่อนแท็บเพื่อดูสถานะโปรเพิ่มเติม →'),
  ({current:'แสดงเฉพาะโปรชั่วคราวที่กำลังใช้อยู่',expiring:'เฉพาะโปรชั่วคราวที่กำลังใช้และจะสิ้นสุดภายใน 24 ชั่วโมง',upcoming:'เฉพาะโปรชั่วคราวที่ยังไม่ถึงเวลาเริ่ม'}[scope])&&h('p',{className:'sdd-recent-note',role:'note'},({current:'แสดงเฉพาะโปรชั่วคราวที่กำลังใช้อยู่',expiring:'เฉพาะโปรชั่วคราวที่กำลังใช้และจะสิ้นสุดภายใน 24 ชั่วโมง',upcoming:'เฉพาะโปรชั่วคราวที่ยังไม่ถึงเวลาเริ่ม'}[scope])),
  scope==='recent'&&h('p',{className:'sdd-recent-note'},'แสดงสินค้าที่เปลี่ยนราคาผ่านปลั๊กอินนี้ล่าสุดก่อน รวมการเริ่มและจบโปรชั่วคราว'),

@@ -24,6 +24,10 @@ try{
  $upcoming=$query('upcoming');$check($contains($upcoming,$pending)&&!$contains($upcoming,$future)&&!$contains($upcoming,$temporary),'upcoming includes only pending temporary plans before start');
  $check($current['tab_counts']['current']===$current['total']&&$current['tab_counts']['expiring']===$ending['total']&&$current['tab_counts']['upcoming']===$upcoming['total'],'tab counts agree with displayed result totals');
  $check($current['tab_counts']['all']===9,'all count respects search and counts parents only');
+ $fast=$query('current',['include_counts'=>'0']);
+ $separate=Catalog::counts(['search'=>$prefix,'scope'=>'current']);
+ $check($fast['items']===$current['items']&&$fast['total']===$current['total']&&$fast['tab_counts']===[],'fast list preserves current-tab products and total');
+ $check(!is_wp_error($separate)&&$separate['tab_counts']===$current['tab_counts'],'separate counts agree with the combined response');
  $check($query('expiring',['stock_status'=>'outofstock'])['total']===0,'stock filter is preserved inside promotion tab');
  $check($query('expiring',['promotion_status'=>'future'])['total']===$ending['total'],'legacy URLs cannot leave a hidden status filter inside a temporary tab');
  $check($query('current',['page'=>2])['items']===[],'pagination preserves promotion scope');
