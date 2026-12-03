@@ -117,3 +117,57 @@ test('queued jobs can be closed during a pause but never while actively dispatch
  const paused=mount(()=>data);await paused.settle();assert.ok(paused.button('ปิดงานนี้'));paused.unmount();
  const running=mount(()=>({...data,settings:{...data.settings,dispatch_enabled:true},queue:{...data.queue,dispatch_enabled:true}}));await running.settle();assert.equal(running.button('ปิดงานนี้'),undefined);running.unmount();
 });
+
+test('success filter resets to page one and refresh never queues work',async()=>{
+ const data=fixture();data.jobs_pagination.page=3;
+ const app=mount(()=>data);await app.settle();
+ const select=app.nodes().find(n=>n.type==='select'&&n.children.some(c=>c?.props?.value==='accepted'));
+ assert.ok(select);assert.ok(select.children.some(c=>c?.props?.value==='simulated'));
+ await select.props.onChange({target:{value:'accepted'}});await app.settle();
+ assert.match(app.calls.at(-1).route,/page=1&filter=accepted/);assert.ok(app.calls.every(c=>c.body===undefined));app.unmount();
+});
+const retryJob=(id,status='retry_wait',blocked=false)=>({id:String(id),product_id:String(id),product_name:'Product '+id,status,retry_blocked:blocked});
+test('page retry confirms exact jobs, excludes accepted/active/blocked jobs and submits sequentially',async()=>{
+ const data=fixture();data.jobs=[retryJob(1),retryJob(2,'needs_attention'),retryJob(3,'accepted'),retryJob(4,'processing'),retryJob(5,'retry_wait','configuration_changed')];
+ const order=[];let inFlight=0;
+ const app=mount(async(route,body)=>{if(body!==undefined){assert.equal(inFlight++,0);order.push(route);await Promise.resolve();inFlight--;return {queued:true};}return data;});
+ await app.settle();app.answers.push(true);await app.button('ลองส่งงานที่มีปัญหาในหน้านี้').props.onClick();await app.settle();
+ assert.deepEqual(order,['cache-updates/1/retry','cache-updates/2/retry']);
+ assert.match(app.prompts[0].text,/#1 Product 1/);assert.doesNotMatch(app.prompts[0].text,/#3 Product 3|#4 Product 4|#5 Product 5/);
+ assert.match(app.text,/ส่งเข้าคิวแล้ว 2 งาน/);assert.match(app.text,/ยังไม่ใช่จำนวนที่ Cloudflare รับแล้ว/);app.unmount();
+});
+test('canceling page retry produces no write and repeated clicks share one confirmation',async()=>{
+ const data=fixture();data.jobs=[retryJob(1)];const app=mount(()=>data);await app.settle();
+ const button=app.button('ลองส่งงานที่มีปัญหาในหน้านี้');
+ await Promise.all([button.props.onClick(),button.props.onClick()]);await app.settle();
+ assert.equal(app.prompts.length,1);assert.equal(app.calls.filter(c=>c.body!==undefined).length,0);app.unmount();
+});
+test('uncertain retry stops the batch, refreshes status and does not replay a request',async()=>{
+ const data=fixture();data.jobs=[retryJob(1),retryJob(2),retryJob(3)];
+ const app=mount((route,body)=>{if(route==='cache-updates/2/retry')throw Object.assign(new Error('connection lost'),{code:'operation_unknown'});return body===undefined?data:{queued:true};});
+ await app.settle();app.answers.push(true);await app.button('ลองส่งงานที่มีปัญหาในหน้านี้').props.onClick();await app.settle();
+ assert.deepEqual(app.calls.filter(c=>c.body!==undefined).map(c=>c.route),['cache-updates/1/retry','cache-updates/2/retry']);
+ assert.match(app.text,/หยุดที่งาน #2/);assert.match(app.text,/ส่งเข้าคิวแล้ว 1 งาน/);assert.match(app.calls.at(-1).route,/^cache-health\?/);app.unmount();
+});
+test('batch skips a job completed by another worker without retrying accepted targets',async()=>{
+ const data=fixture();data.jobs=[retryJob(1),retryJob(2)];
+ const app=mount((route,body)=>{if(route==='cache-updates/1/retry')throw Object.assign(new Error('completed'),{code:'not_retryable'});return body===undefined?data:{queued:true};});
+ await app.settle();app.answers.push(true);await app.button('ลองส่งงานที่มีปัญหาในหน้านี้').props.onClick();await app.settle();
+ assert.match(app.text,/ส่งเข้าคิวแล้ว 1 งาน · ข้าม 1 งาน/);app.unmount();
+});
+test('page retry is bounded to 25 jobs and disabled when paused or credentials need verification',async()=>{
+ const data=fixture();data.jobs=Array.from({length:30},(_,i)=>retryJob(i+1));
+ const app=mount((route,body)=>body===undefined?data:{queued:true});await app.settle();app.answers.push(true);
+ await app.button('ลองส่งงานที่มีปัญหาในหน้านี้').props.onClick();await app.settle();
+ assert.equal(app.calls.filter(c=>c.body!==undefined).length,25);assert.doesNotMatch(app.prompts[0].text,/#26 Product/);app.unmount();
+ for(const values of [{queue:{...data.queue,dispatch_enabled:false}},{live_verified:false,connection:{verification_state:'recheck_required'}}]){
+  const blocked=mount(()=>({...data,...values}));await blocked.settle();const button=blocked.button('ลองส่งงานที่มีปัญหาในหน้านี้');assert.equal(button.props.disabled,true);
+  await button.props.onClick();assert.equal(blocked.calls.filter(c=>c.body!==undefined).length,0);blocked.unmount();
+ }
+});
+test('leaving during a page retry stops subsequent jobs',async()=>{
+ const data=fixture();data.jobs=[retryJob(1),retryJob(2)];let finish;
+ const app=mount((route,body)=>body===undefined?data:new Promise(resolve=>finish=resolve));await app.settle();app.answers.push(true);
+ const pending=app.button('ลองส่งงานที่มีปัญหาในหน้านี้').props.onClick();await app.settle();app.unmount();finish({queued:true});await pending;
+ assert.equal(app.calls.filter(c=>c.body!==undefined).length,1);
+});

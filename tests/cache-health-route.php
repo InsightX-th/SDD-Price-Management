@@ -29,6 +29,7 @@ namespace {
         public function get_query_params(): array { return $this->query; }
     };
     $valid = [ [[], 1, 'all'], [['page'=>'2','filter'=>'attention'], 2, 'attention'], [['page'=>3,'filter'=>'pending'], 3, 'pending'] ];
+    foreach(['accepted','retry_wait','simulated','closed'] as $filter){$valid[]=[['filter'=>$filter],1,$filter];}
     foreach ($valid as [$query, $page, $filter]) {
         $result = $callback($request($query));
         if ($result !== compact('page', 'filter')) { throw new RuntimeException('Valid health query rejected'); }

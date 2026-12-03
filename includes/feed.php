@@ -16,31 +16,38 @@ final class Feed {
     public static function publish(): bool {
         if (!Schema::ready()) { return false; }
         global $wpdb;
-        $db = null; $transaction = false;
+        $db = null; $transaction = false; $stage='connect';
         try {
             $db = new \wpdb(DB_USER, DB_PASSWORD, DB_NAME, DB_HOST);
             $db->suppress_errors(true);
-            if (!$db->dbh || $db->dbh === $wpdb->dbh) { return false; }
+            if (!$db->dbh) { throw new \RuntimeException('Publication connection unavailable.',2006); }
+            if ($db->dbh === $wpdb->dbh) { $db=null;throw new \RuntimeException('Publication requires a dedicated connection.'); }
             $run = static function (string $sql) use ($db): void { if ($db->query($sql) === false) { throw new \RuntimeException('Publication query failed.'); } };
             $state=Schema::table('feed_state');$published=Schema::table('publications');$events=Schema::table('events');
+            $stage='setup';
             $run('SET SESSION innodb_lock_wait_timeout=1');
             $run('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
-            $run('START TRANSACTION');$transaction=true;
+            $stage='begin';$run('START TRANSACTION');$transaction=true;
+            $stage='lock';
             $run("INSERT IGNORE INTO $state (id,sequence) VALUES (1,0)");
             $head=$db->get_var("SELECT sequence FROM $state WHERE id=1 FOR UPDATE");
             if ($head===null || !preg_match('/^(0|[1-9][0-9]{0,17})$/D',(string)$head)) { throw new \RuntimeException('Invalid publication head.'); }
+            $stage='scan';
             $ids=$db->get_col("SELECT e.id FROM $events e LEFT JOIN $published p ON p.event_id=e.id WHERE p.event_id IS NULL ORDER BY e.id LIMIT 200");
             if ($db->last_error) { throw new \RuntimeException('Publication scan failed.'); }
             $next=(int)$head;
-            foreach ($ids as $id) {
+            $stage='insert';foreach ($ids as $id) {
                 if ($next>=999999999999999999) { throw new \RuntimeException('Publication sequence exhausted.'); }
                 if ($db->insert($published,['sequence'=>++$next,'event_id'=>$id,'published_at'=>gmdate('Y-m-d H:i:s')])===false) { throw new \RuntimeException('Publication insert failed.'); }
             }
-            if ($db->update($state,['sequence'=>$next],['id'=>1])===false) { throw new \RuntimeException('Publication head failed.'); }
-            $run('COMMIT');$transaction=false;
+            $stage='advance';if ($db->update($state,['sequence'=>$next],['id'=>1])===false) { throw new \RuntimeException('Publication head failed.'); }
+            $stage='commit';$run('COMMIT');$transaction=false;
             return true;
         } catch (\Throwable $e) {
-            API::log('publication_failure');return false;
+            $errno=(int)$e->getCode();
+            try{if($db&&$db->dbh instanceof \mysqli){$errno=mysqli_errno($db->dbh)?:$errno;}}catch(\Throwable){}
+            $reason=match($errno){1205=>'lock_wait',1213=>'deadlock',2006,2013=>'connection_lost',1040=>'connection_limit',1044,1045=>'permission',1054,1146=>'schema',1062=>'duplicate',default=>'unknown'};
+            API::log('publication_failure',['stage'=>$stage,'database_error'=>$reason]);return false;
         } finally {
             if ($db) { if ($transaction) { $db->query('ROLLBACK'); } $db->close(); }
         }
