@@ -70,6 +70,23 @@ test('saved operational status is unaffected by an unsaved mode checkbox',async(
  assert.match(app.text,/เปิดใช้งานจริง/);assert.doesNotMatch(app.text,/เปิดโหมดทดลอง/);app.unmount();
 });
 
+test('exact page URL mode is saved and kept when pausing dispatch',async()=>{
+ let data=fixture();
+ const app=mount((route,body)=>{
+  if(route==='cache-settings')data={...data,settings:body,queue:{...data.queue,dispatch_enabled:body.dispatch_enabled}};
+  return data;
+ });
+ await app.settle();
+ const selectMode=()=>app.nodes().find(node=>node.type==='select'&&node.props['aria-describedby']==='sdd-cache-page-purge-help');
+ assert.equal(selectMode().props.value,'prefix');
+ selectMode().props.onChange({target:{value:'url'}});app.render();
+ await app.button('บันทึกการอัปเดตหน้าร้าน').props.onClick();await app.settle();
+ assert.equal(app.calls.filter(call=>call.route==='cache-settings').at(-1).body.purge_page_urls,true);
+ await app.button('พักการส่ง').props.onClick();await app.settle();
+ assert.equal(app.calls.filter(call=>call.route==='cache-settings').at(-1).body.purge_page_urls,true);
+ app.unmount();
+});
+
 test('backend pagination and blocked retry reasons are respected',async()=>{
  const data=fixture();
  data.jobs_pagination={page:1,total_pages:2,total:26,per_page:25,filter:'all'};

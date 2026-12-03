@@ -27,7 +27,7 @@ final class CachePurge {
         return $result;
     }
     public static function settings(): array {
-        return array_replace(['capture_enabled'=>false,'dispatch_enabled'=>false,'dry_run'=>true,'inventory_ack'=>false,'per_page'=>12,'devices'=>[],'extra_urls'=>[]], (array)get_option('sdd_cache_settings', []));
+        return array_replace(['capture_enabled'=>false,'dispatch_enabled'=>false,'dry_run'=>true,'inventory_ack'=>false,'per_page'=>12,'devices'=>[],'extra_urls'=>[],'purge_page_urls'=>false], (array)get_option('sdd_cache_settings', []));
     }
     public static function originError(array $settings): ?\WP_Error {
         if (!$settings['dry_run'] && wp_parse_url(home_url('/'), PHP_URL_SCHEME) !== 'https') {
@@ -307,16 +307,16 @@ final class CachePurge {
     }
     public static function saveSettings(mixed $in): array|\WP_Error {
         if (!current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
-        if (is_array($in)) { $in=array_replace(['inventory_ack'=>true,'per_page'=>12,'devices'=>[]],$in); }
-        $keys=['capture_enabled','dispatch_enabled','dry_run','inventory_ack','per_page','devices','extra_urls'];
+        $previous = self::settings();
+        if (is_array($in)) { $in=array_replace(['inventory_ack'=>true,'per_page'=>12,'devices'=>[],'purge_page_urls'=>$previous['purge_page_urls']],$in); }
+        $keys=['capture_enabled','dispatch_enabled','dry_run','inventory_ack','per_page','devices','extra_urls','purge_page_urls'];
         if (!is_array($in)||array_diff(array_keys($in),$keys)||array_diff($keys,array_keys($in))) { return API::error('invalid_input','ข้อมูลตั้งค่าแคชไม่ครบ',400); }
-        foreach (['capture_enabled','dispatch_enabled','dry_run','inventory_ack'] as $key) { if (!is_bool($in[$key])) { return API::error('invalid_input','รูปแบบการตั้งค่าไม่ถูกต้อง',400); } }
+        foreach (['capture_enabled','dispatch_enabled','dry_run','inventory_ack','purge_page_urls'] as $key) { if (!is_bool($in[$key])) { return API::error('invalid_input','รูปแบบการตั้งค่าไม่ถูกต้อง',400); } }
         if (!is_int($in['per_page'])||$in['per_page']<1||$in['per_page']>100||!is_array($in['devices'])||!array_is_list($in['devices'])||count($in['devices'])>3||count(array_filter($in['devices'],'is_string'))!==count($in['devices'])||array_diff($in['devices'],['desktop','mobile','tablet'])||!is_array($in['extra_urls'])||!array_is_list($in['extra_urls'])||count($in['extra_urls'])>100) { return API::error('invalid_input','ตรวจจำนวนสินค้าต่อหน้าและประเภทอุปกรณ์',400); }
         foreach ($in['extra_urls'] as $url) { if (!is_string($url)||!CacheURLs::allowed($url,$in['dry_run'])) { return API::error('invalid_url','URL ต้องเป็นหน้าสาธารณะบนโดเมนเว็บไซต์นี้',400); } }
         $in['devices']=array_values(array_unique($in['devices']));sort($in['devices']);$in['extra_urls']=array_values(array_unique($in['extra_urls']));
         if (($in['capture_enabled']||$in['dispatch_enabled']) && (!CacheSchema::ready()||!$in['inventory_ack'])) { return API::error('cache_not_ready','ตรวจฐานข้อมูลและยืนยันรายการหน้าเว็บก่อนเปิดใช้',503); }
         if ($in['dispatch_enabled'] && !self::schedulerReady()) { return API::error('scheduler_unavailable','Action Scheduler ยังไม่พร้อม งานจะถูกเก็บไว้',503); }
-        $previous = self::settings();
         if ($in['dispatch_enabled'] || ($in['capture_enabled'] && !$previous['capture_enabled']) || ($in['capture_enabled'] && $previous['dry_run'])) {
             if ($originError=self::originError($in)) { return $originError; }
         }
