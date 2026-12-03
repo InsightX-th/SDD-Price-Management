@@ -101,14 +101,19 @@ final class SystemLogs {
         if (strlen($line)>4095 || !preg_match('/^(?<time>\[[^\]]{1,40}\]|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s+(?<level>ERROR|CRITICAL|ALERT|EMERGENCY|WARNING)\s+(?<message>[^\r\n]*)\z/',$line,$m)) { return null; }
         if (!preg_match('/^(?<code>[a-z_]{3,64})(?:\s+CONTEXT:\s*(?<context>\{[^\r\n]{0,1024}\}))?\z/',trim($m['message']),$message)) { return null; }
         if (!in_array($message['code'],self::EVENTS,true)) { return null; }
-        $requestId=null;
+        $requestId=null;$diagnostics=[];
         if (!empty($message['context'])) {
             $context=json_decode($message['context'],true);
-            if (!is_array($context) || array_diff(array_keys($context),['request_id']) || !is_string($context['request_id']??null) || !preg_match('/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/D',$context['request_id'])) { return null; }
+            if (!is_array($context) || array_diff(array_keys($context),['request_id','stage','database_error']) || !is_string($context['request_id']??null) || !preg_match('/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/D',$context['request_id'])) { return null; }
             $requestId=$context['request_id'];
+            foreach(['stage'=>['connect','setup','begin','lock','scan','insert','advance','commit'],'database_error'=>['lock_wait','deadlock','connection_lost','connection_limit','permission','schema','duplicate','unknown']] as $key=>$allowed){
+                if(!array_key_exists($key,$context)){continue;}
+                if($message['code']!=='publication_failure'||!in_array($context[$key],$allowed,true)){return null;}
+                $diagnostics[$key]=$context[$key];
+            }
         }
         $timestamp=strtotime(trim($m['time'],'[]')); if ($timestamp===false) { return null; }
-        return ['occurred_at'=>gmdate('c',$timestamp),'level'=>$m['level'],'event'=>$message['code'],'request_id'=>$requestId];
+        return ['occurred_at'=>gmdate('c',$timestamp),'level'=>$m['level'],'event'=>$message['code'],'request_id'=>$requestId]+$diagnostics;
     }
 
     /** Keep WooCommerce's global cleanup from deleting this source before its own 30-day policy. */

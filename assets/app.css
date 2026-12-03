@@ -57,7 +57,7 @@ body.toplevel_page_sdd-stock-price #wpbody-content{padding:0}
 .sdd-temporary>button{margin-top:12px;font-size:12px}
 .sdd-promotion{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:10px 12px;border:1px solid #dcdcde;background:#f6f7f7;margin-bottom:12px;border-radius:4px}
 .sdd-promotion small{display:block;flex-basis:100%;font-size:12px;color:#646970}
-.sdd-confirmation{max-width:560px;width:calc(100% - 32px);border:1px solid #c3c4c7;border-radius:8px;padding:24px;color:#1d2327;background:#fff;box-shadow:0 12px 50px #0003}
+.sdd-confirmation{max-width:560px;width:calc(100% - 32px);max-height:calc(100dvh - 32px);overflow-y:auto;border:1px solid #c3c4c7;border-radius:8px;padding:24px;color:#1d2327;background:#fff;box-shadow:0 12px 50px #0003}
 .sdd-confirmation::backdrop{background:#1d232780}
 .sdd-confirmation h2{font-size:18px;margin:0 0 14px}
 .sdd-confirmation p{white-space:pre-line;overflow-wrap:anywhere}

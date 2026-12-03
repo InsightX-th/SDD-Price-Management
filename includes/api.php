@@ -5,13 +5,18 @@ final class API {
     private static ?string $requestId = null;
     public static function requestId(): string { return self::$requestId ??= wp_generate_uuid4(); }
     public static function error(string $code, string $message, int $status, array $data = []): \WP_Error { return new \WP_Error($code, $message, ['status' => $status, 'request_id' => self::requestId()] + $data); }
-    public static function log(string $code): void {
+    public static function log(string $code, array $diagnostics = []): void {
         if (!in_array($code, ['writer_failure','schema_failure','publication_failure','external_observation_failure','external_reduction_failure'], true) || !function_exists('wc_get_logger')) { return; }
         if (class_exists(SystemLogs::class) && !SystemLogs::claimLogEmission()) { return; }
         // WC logger owns rotation/storage. Limit this adapter's error emission to 10/minute (soft).
         $key = 'sdd_log_' . gmdate('YmdHi'); $n = (int) get_transient($key);
         if ($n >= 10) { return; } set_transient($key, $n+1, 120);
-        try { wc_get_logger()->error($code, ['source' => 'sdd-stock-price', 'request_id' => self::requestId()]); } catch (\Throwable $e) { /* Technical logger cannot turn a committed write into a failure. */ }
+        $context=['source'=>'sdd-stock-price','request_id'=>self::requestId()];
+        if($code==='publication_failure'){
+            if(in_array($diagnostics['stage']??null,['connect','setup','begin','lock','scan','insert','advance','commit'],true)){$context['stage']=$diagnostics['stage'];}
+            if(in_array($diagnostics['database_error']??null,['lock_wait','deadlock','connection_lost','connection_limit','permission','schema','duplicate','unknown'],true)){$context['database_error']=$diagnostics['database_error'];}
+        }
+        try { wc_get_logger()->error($code, $context); } catch (\Throwable $e) { /* Technical logger cannot turn a committed write into a failure. */ }
     }
     public static function permission(\WP_REST_Request $r, string $cap = 'sdd_view_products'): true|\WP_Error {
         // Cookie identity must agree with WordPress's authenticated user; reject JWT/application passwords.
@@ -33,7 +38,7 @@ final class API {
                 $query = $r->get_query_params();
                 $page = $query['page'] ?? '1';
                 $filter = $query['filter'] ?? 'all';
-                if (array_diff(array_keys($query), ['page', 'filter','job_id']) || !is_scalar($page) || !preg_match('/^[1-9][0-9]{0,5}$/D', (string)$page) || !is_string($filter) || !in_array($filter, ['all', 'attention', 'pending'], true)) {
+                if (array_diff(array_keys($query), ['page', 'filter','job_id']) || !is_scalar($page) || !preg_match('/^[1-9][0-9]{0,5}$/D', (string)$page) || !is_string($filter) || !in_array($filter, ['all', 'attention', 'pending', 'accepted', 'retry_wait', 'simulated', 'closed'], true)) {
                     return self::error('invalid_query', 'ตรวจหน้ารายการและตัวกรองงานอีกครั้ง', 400);
                 }
                 $job = $query['job_id'] ?? null;

@@ -9,6 +9,16 @@ const epoch=date=>Date.parse(date+'T12:00:00+07:00')/1000;
 const item=(id,start,end)=>({promotion_id:id,id,name:'Product '+id,status:'active',price:'8000',starts_at:epoch(start),ends_at:epoch(end)});
 const nodes=tree=>!tree||typeof tree!=='object'?[]:[tree,...tree.children.flatMap(nodes)];
 const text=tree=>!tree?'':typeof tree==='object'?tree.children.map(text).join(' '):String(tree);
+test('cache totals distinguish accepted jobs, pending work, simulation and closed history',()=>{
+ const queue={state:'available',pending:4,attention:1,counts:{total:14,accepted:6,waiting:3,retry_wait:2,attention:1,simulated:3,closed:1}};
+ const view=setup().CacheQueueSummary({data:queue});
+ assert.match(text(view),/6.*งาน Cloudflare รับคำขอครบแล้ว/);
+ assert.match(text(view),/2.*งานรอลองใหม่/);assert.match(text(view),/3.*งานทดลอง/);assert.match(text(view),/1.*งานปิดโดยผู้ดูแล/);
+ assert.match(text(view),/รวม 14 งาน/);assert.match(text(view),/สินค้าเดียวอาจมีหลายงาน/);assert.match(text(view),/ยังต้องเปิดหน้าร้านตรวจราคาจริง/);
+ assert.ok(setup().CacheQueueSummary({data:{...queue,state:'disabled'}}));
+ const unknown=setup().CacheQueueSummary({data:{...queue,state:'unavailable'}});
+ assert.match(text(unknown),/ยังตรวจสถานะ/);assert.doesNotMatch(text(unknown),/6.*งาน Cloudflare รับคำขอครบแล้ว/);
+});
 test('calendar clips cross-month promotions and splits them at week boundaries',()=>{const ui=setup(),weeks=ui.calendarWeeks('2026-11',[item('1','2026-10-30','2026-11-10')]);assert.equal(weeks[0].segments[0].start,1);assert.equal(weeks[0].segments[0].end,7);assert.equal(weeks[1].segments[0].start,8);assert.equal(weeks[1].segments[0].end,10);assert.equal(weeks[2].segments.length,0);});
 test('overlapping promotions get separate lanes; adjacent promotions share a lane',()=>{const ui=setup(),week=ui.calendarWeeks('2026-11',[item('1','2026-11-01','2026-11-03'),item('2','2026-11-02','2026-11-04'),item('3','2026-11-04','2026-11-06')])[0];assert.equal(week.segments[0].lane,0);assert.equal(week.segments[1].lane,1);assert.equal(week.segments[2].lane,0);});
 test('crowded weeks expose overflow instead of overlapping more than four lanes',()=>{const week=setup().calendarWeeks('2026-11',Array.from({length:6},(_,i)=>item(String(i),'2026-11-01','2026-11-07')))[0];assert.equal(week.segments.length,4);assert.equal(week.hidden,2);});
@@ -24,9 +34,13 @@ test('invalid URL values fall back to supported controls',()=>{const r=setup().r
 test('confirmation button states the actual consequence',()=>{const tree=setup().Confirmation({request:{title:'ปิดรายการตรวจสอบ',text:'คงราคาปัจจุบัน',confirmLabel:'ปิดรายการและคงราคา'},onDone:()=>{}});assert.match(text(tree),/ปิดรายการและคงราคา/);assert.doesNotMatch(text(tree),/ยืนยันบันทึก/);});
 
 test('cache status distinguishes provider acceptance from verification and dry run',()=>{const ui=setup();assert.equal(ui.cacheUpdateText({state:'disabled'}),'');assert.equal(ui.cacheUpdateText({state:'idle'}),'');assert.match(ui.cacheUpdateText({state:'accepted'}),/รับคำขอ/);assert.doesNotMatch(ui.cacheUpdateText({state:'accepted'}),/ตรวจพบ|ทุกหน้า|สำเร็จ/);assert.match(ui.cacheUpdateText({state:'simulated'}),/ยังไม่ได้อัปเดตบนเว็บไซต์จริง/);assert.match(ui.cacheUpdateText({state:'retry_wait'}),/ลองใหม่/);assert.match(ui.cacheUpdateText({state:'unavailable'}),/ตรวจสถานะ/);});
-test('paused cache queue reports retained work without implying a price failure',()=>{const tree=setup().CacheQueueSummary({data:{state:'available',pending:3,attention:1,dry_run:true,dispatch_enabled:false}});assert.match(text(tree),/2\s+รายการกำลังรอ/);assert.match(text(tree),/1\s+รายการต้องตรวจสอบ/);assert.match(text(tree),/รายการที่รอยังอยู่/);assert.match(text(tree),/ทดลองอยู่/);assert.doesNotMatch(text(tree),/บันทึกราคาล้มเหลว/);assert.equal(setup().CacheQueueSummary({data:{state:'disabled'}}),null);});
+test('paused cache queue reports retained work without implying a price failure',()=>{const tree=setup().CacheQueueSummary({data:{state:'available',pending:3,attention:1,dry_run:true,dispatch_enabled:false}});assert.match(text(tree),/2\s+งานกำลังรอ/);assert.match(text(tree),/1\s+งานต้องตรวจสอบ/);assert.match(text(tree),/รายการที่รอยังอยู่/);assert.match(text(tree),/ทดลองอยู่/);assert.doesNotMatch(text(tree),/บันทึกราคาล้มเหลว/);assert.equal(setup().CacheQueueSummary({data:{state:'disabled'}}),null);});
 
 test('cache queue summary distinguishes connection failure from a stalled worker',()=>{const {CacheQueueSummary}=setup();const queue={state:'available',pending:1,attention:0};assert.match(text(CacheQueueSummary({data:{...queue,operational_state:'paused_error'}})),/ตรวจการเชื่อมต่อ Cloudflare/);assert.match(text(CacheQueueSummary({data:{...queue,operational_state:'stalled',dispatch_enabled:true}})),/เบื้องหลังล่าช้า/);});
+test('worker checkpoint shows an interrupted stage without claiming that a process is still running',()=>{
+ const tree=setup().CacheQueueSummary({data:{state:'available',pending:1,attention:0,worker_progress:{stage:'acknowledge',state:'running',elapsed_ms:4200,prepared:20,claimed:20,acknowledged:0,job_id:12,updated_at:1796256000}}});
+ assert.match(text(tree),/บันทึกผลตอบรับ/);assert.match(text(tree),/ยังไม่บันทึกจบรอบ/);assert.match(text(tree),/รับมาทำ 20/);assert.match(text(tree),/งาน #12/);assert.match(text(tree),/ไม่ยืนยันว่าตัวประมวลผลยังทำงานอยู่/);
+});
 test('Cloudflare setup needs only connection credentials and hides page-count/device configuration',()=>{const data={credentials_ready:false,live_verified:false,schema_ready:true,scheduler_ready:true,connection:{zone_id:'',has_token:false},settings:{capture_enabled:false,dispatch_enabled:false,dry_run:true,extra_urls:[]},queue:{state:'disabled'},jobs:[]};const tree=setup([data]).CacheSettings();assert.match(text(tree),/Zone ID/);assert.match(text(tree),/API Token/);assert.match(text(tree),/ตรวจการเชื่อมต่อและบันทึก/);assert.doesNotMatch(text(tree),/จำนวนสินค้าที่แสดงต่อหน้า|เว็บไซต์แยกข้อมูลตามอุปกรณ์|SDD_CF_/);const toggles=nodes(tree).filter(n=>n.type==='input'&&n.props.type==='checkbox');assert.equal(toggles.length,2);const master=nodes(tree).find(n=>n.props.className==='sdd-cache-master-toggle');assert.ok(master);});
 
 test('CSV review puts blocking rows first and prevents partial confirmation',()=>{

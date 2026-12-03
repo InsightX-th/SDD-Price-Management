@@ -51,19 +51,34 @@ function CacheUpdateStatus({id,detail=false,compact=false,onJob}){
  return h('small',{className:'sdd-cache-status '+tone,role:'status','data-cache-state':update.state},message,detail&&update.updated_at&&h('span',null,' · '+displayDate(update.updated_at)),onJob&&update.job_id&&h('button',{type:'button',onClick:()=>onJob(update.job_id)},'ดูงานนี้ในคิว'));
 }
 function CacheQueueSummary({data}){
- if(!data||data.state==='disabled')return null;
+ if(!data||(data.state==='disabled'&&!data.counts?.total))return null;
  const attention=Number(data.attention)||0;
  const waiting=Math.max(0,(Number(data.pending)||0)-attention);
  const status=data.operational_state;
  return h('div',{className:'sdd-cache-summary'},
   data.state==='unavailable'?h('p',null,'ยังตรวจสถานะการอัปเดตราคาบนหน้าร้านไม่ได้'):h('div',{className:'sdd-cache-counts'},
-   h('p',null,h('strong',null,waiting),' รายการกำลังรอส่งหรือกำลังส่ง'),
-   h('p',{className:attention?'sdd-cache-count-alert':undefined},h('strong',null,attention),' รายการต้องตรวจสอบ')),
-  data.dry_run&&h('p',null,'ทดลองอยู่ · ยังไม่ได้ส่งคำขอไป Cloudflare'),
+   h('p',null,h('strong',null,waiting),' งานกำลังรอส่งหรือกำลังส่ง'),
+   h('p',{className:attention?'sdd-cache-count-alert':undefined},h('strong',null,attention),' งานต้องตรวจสอบ')),
+  data.state!=='unavailable'&&data.counts&&h('div',null,
+   h('div',{className:'sdd-cache-counts'},
+    h('p',null,h('strong',null,data.counts.accepted.toLocaleString('th-TH')),' งาน Cloudflare รับคำขอครบแล้ว'),
+    h('p',null,h('strong',null,data.counts.retry_wait.toLocaleString('th-TH')),' งานรอลองใหม่ (รวมอยู่ในรายการรอส่ง)'),
+    h('p',null,h('strong',null,data.counts.simulated.toLocaleString('th-TH')),' งานทดลอง'),
+    h('p',null,h('strong',null,data.counts.closed.toLocaleString('th-TH')),' งานปิดโดยผู้ดูแล')),
+   h('small',null,'รวม '+data.counts.total.toLocaleString('th-TH')+' งานในประวัติที่ยังเก็บอยู่ · สินค้าเดียวอาจมีหลายงาน · งานที่จบแล้วเก็บประมาณ 30 วัน'),
+   h('p',{className:'sdd-plan-help'},'Cloudflare ตอบรับครบทุกเป้าหมายของงานแล้ว ยังต้องเปิดหน้าร้านตรวจราคาจริง')),
+  data.state!=='disabled'&&data.dry_run&&h('p',null,'ทดลองอยู่ · ยังไม่ได้ส่งคำขอไป Cloudflare'),
   status==='paused_error'&&h('p',{className:'sdd-cache-count-alert'},'พักส่งคำขอ · ตรวจการเชื่อมต่อ Cloudflare'),
   status==='stalled'&&h('p',{className:'sdd-cache-count-alert'},'งานส่งคำขอเบื้องหลังล่าช้า'),
   status==='unavailable'&&data.state!=='unavailable'&&h('p',{className:'sdd-cache-count-alert'},'ระบบส่งคำขอเบื้องหลังไม่พร้อม'),
-  status!=='paused_error'&&!data.dispatch_enabled&&data.pending>0&&h('p',null,'พักส่งคำขอ · รายการที่รอยังอยู่'));
+  status!=='paused_error'&&!data.dispatch_enabled&&data.pending>0&&h('p',null,'พักส่งคำขอ · รายการที่รอยังอยู่'),
+  data.worker_progress&&h('details',{className:'sdd-cache-job-support'},h('summary',null,'ข้อมูลรอบส่งล่าสุดสำหรับผู้ดูแล'),
+   h('p',null,'ขั้นตอนล่าสุดที่บันทึก: '+({start:'เริ่มรอบ',enumerate:'เตรียมเป้าหมาย',select:'อ่านคิว',claim:'รับเป้าหมายมาทำ',http:'เรียก Cloudflare',acknowledge:'บันทึกผลตอบรับ',settle:'สรุปสถานะงาน',finish:'จบรอบ'}[data.worker_progress.stage]||'ไม่ทราบ')),
+   h('p',null,'ผลที่บันทึก: '+({running:'ยังไม่บันทึกจบรอบ',completed:'จบรอบแล้ว',yielded:'หยุดรอบเพื่อทำต่อ',failed:'รอบล้มเหลว'}[data.worker_progress.state]||'ไม่ทราบ')+' · เวลาที่บันทึกได้ '+(data.worker_progress.elapsed_ms/1000).toLocaleString('th-TH',{maximumFractionDigits:1})+' วินาที'),
+   h('p',null,'เตรียม '+data.worker_progress.prepared+' · รับมาทำ '+data.worker_progress.claimed+' · บันทึกผล '+data.worker_progress.acknowledged+' เป้าหมาย'),
+   data.worker_progress.job_id>0&&h('p',null,'งาน #'+data.worker_progress.job_id),
+   h('p',null,'บันทึกล่าสุด '+displayDate(new Date(data.worker_progress.updated_at*1000).toISOString())),
+   h('p',null,'เป็นจุดตรวจล่าสุดที่ระบบบันทึกไว้ ไม่ยืนยันว่าตัวประมวลผลยังทำงานอยู่')));
 }
 function cacheRemedy(code){
  return ({
@@ -94,7 +109,7 @@ function CacheSettings({jobId}={}){
  const [job,setJob]=useState(jobId||'');
  const connectionPanel=useRef(null);
  const openedJob=useRef(false),jobHeading=useRef(null);
- const live=useRef(true);
+ const live=useRef(true),retryPageActive=useRef(false);
  useEffect(()=>{
   live.current=true;
   run('refresh',()=>read());
@@ -198,6 +213,34 @@ function CacheSettings({jobId}={}){
    await read();
   },'ส่งงานเข้าคิวให้ลองอีกครั้งแล้ว');
  }
+ async function retryPage(){
+  if(retryPageActive.current||busy)return;
+  const eligible=(data?.jobs||[]).filter(item=>['needs_attention','retry_wait'].includes(item.status)&&!item.retry_blocked).slice(0,25);
+  if(!eligible.length||!queue?.dispatch_enabled||!data.scheduler_ready||needsConnection)return;
+  retryPageActive.current=true;
+  try{
+   const names=eligible.map(item=>'#'+item.id+' '+(item.product_name||'สินค้า #'+item.product_id)).join('\n');
+   const confirmed=await confirmChange('ลองส่ง '+eligible.length+' งานที่มีปัญหาในหน้านี้อีกครั้งหรือไม่?\n'+names+'\n'+(settings.dry_run?'โหมดทดลอง: ไม่ส่งคำขอไป Cloudflare จริง\n':'')+'ระบบจะส่งเข้าคิวทีละงาน โดยไม่เปลี่ยนราคาสินค้า งานที่ส่งผ่านแล้วและเป้าหมายที่สำเร็จแล้วจะไม่ถูกส่งซ้ำ',
+    {title:'ลองส่งงานที่มีปัญหาในหน้านี้',confirmLabel:'ยืนยันส่งเข้าคิว '+eligible.length+' งาน'});
+   if(!confirmed||!live.current)return;
+   return await run('retry-page',async()=>{
+    let queued=0,skipped=0,uncertain='';
+    for(const item of eligible){
+     if(!live.current)break;
+     setMessage('ส่งเข้าคิวแล้ว '+queued+' / '+eligible.length+' งาน');
+     try{await api('cache-updates/'+item.id+'/retry',{});queued++;}
+     catch(e){
+      if(['not_retryable','configuration_changed','replay_limit','not_found'].includes(e.code)){skipped++;continue;}
+      uncertain='หยุดที่งาน #'+item.id+' · '+e.message+' กรุณารีเฟรชสถานะก่อนลองอีกครั้ง';break;
+     }
+    }
+    if(!live.current)return;
+    try{await read();}catch(e){uncertain=uncertain||'อ่านสถานะล่าสุดไม่ได้ กรุณารีเฟรชสถานะก่อนลองอีกครั้ง';}
+    setMessage('ส่งเข้าคิวแล้ว '+queued+' งาน · ข้าม '+skipped+' งาน · ยังไม่ได้ส่งเข้าคิวหรือยังยืนยันไม่ได้ '+(eligible.length-queued-skipped)+' งาน ผลนี้ยังไม่ใช่จำนวนที่ Cloudflare รับแล้ว');
+    if(uncertain)setError(uncertain);
+   });
+  }finally{retryPageActive.current=false;}
+ }
  async function closeJob(job,name){
   const confirmed=await confirmChange('ปิดงานอัปเดตหน้าร้านของ '+name+' หรือไม่? งานนี้จะหยุดส่ง กรุณาตรวจราคาหน้าร้านด้วยตนเอง ราคาสินค้าคงเดิม',
    {title:'ปิดงานอัปเดตหน้าร้าน',confirmLabel:'ยืนยันปิดงาน'});
@@ -257,7 +300,10 @@ function CacheSettings({jobId}={}){
   data&&h('section',{className:'sdd-cache-jobs','aria-label':'คิวอัปเดตหน้าร้าน'},
    h('div',{className:'sdd-card-heading'},h('h4',null,'คิวอัปเดตหน้าร้าน'),
     h('label',null,'แสดงงาน ',h('select',{value:filter,disabled:!!busy,onChange:e=>refresh(1,e.target.value)},
-     h('option',{value:'all'},'ทั้งหมด'),h('option',{value:'attention'},'ต้องตรวจสอบ'),h('option',{value:'pending'},'กำลังรอส่ง')))),
+     h('option',{value:'all'},'ทั้งหมด'),h('option',{value:'accepted'},'Cloudflare รับครบแล้ว'),h('option',{value:'attention'},'ต้องตรวจสอบ'),h('option',{value:'pending'},'กำลังรอส่ง'),h('option',{value:'retry_wait'},'รอลองใหม่'),h('option',{value:'simulated'},'ทดลอง'),h('option',{value:'closed'},'ปิดโดยผู้ดูแล')))),
+   data.server_time&&h('p',{className:'sdd-plan-help'},'อ่านสถานะล่าสุด '+displayDate(data.server_time)),
+   pagination&&h('p',{className:'sdd-plan-help'},'พบ '+pagination.total.toLocaleString('th-TH')+' งานในตัวกรองนี้ · หน้าละ '+pagination.per_page+' งาน'),
+   jobs.some(item=>['needs_attention','retry_wait'].includes(item.status)&&!item.retry_blocked)&&h('button',{type:'button',disabled:!!busy||!queue?.dispatch_enabled||!data.scheduler_ready||needsConnection,onClick:retryPage},busy==='retry-page'?'กำลังส่งเข้าคิว…':'ลองส่งงานที่มีปัญหาในหน้านี้'),
    queue?.oldest_at&&h('p',{className:'sdd-plan-help'},'งานที่ค้างนานที่สุดตั้งแต่ '+displayDate(queue.oldest_at)),
    queue?.next_retry_at&&queue.dispatch_enabled&&h('p',{className:'sdd-plan-help'},'รอบถัดไป '+displayDate(queue.next_retry_at)),
    data.jobs_error?h('p',{role:'alert',className:'sdd-error'},'อ่านรายการงานไม่ได้ กรุณารีเฟรชสถานะ'):
@@ -532,9 +578,9 @@ function Setup({onClose,onSaved,jobId}){
  cfg.canManageCache&&h(CacheSettings,{jobId}),h(HealthPanel,{data:health,error:healthError,busy:healthBusy,onRefresh:loadHealth,stopped}),cfg.canLogs&&h(LogViewer),h('div',{className:'sdd-actions'},h('button',{className:'sdd-primary',disabled:busy||settingsLoading||!!settingsError||!settings||!cfg.canManageCache,onClick:save},busy?'กำลังบันทึก…':'บันทึกการตั้งค่าแบรนด์'),h('button',{onClick:onClose,disabled:busy},'กลับตาราง')));
 }
 function downloadLogCsv(data){
- const columns=['เวลา (UTC)','ระดับ','เหตุการณ์','Request ID'];
+ const columns=['เวลา (UTC)','ระดับ','เหตุการณ์','Request ID','ขั้นตอน','สาเหตุฐานข้อมูล'];
  const quote=value=>'"'+String(value??'').replace(/"/g,'""')+'"';
- const rows=[columns,...data.items.map(item=>[item.occurred_at,item.level,item.event,item.request_id||''])];
+ const rows=[columns,...data.items.map(item=>[item.occurred_at,item.level,item.event,item.request_id||'',item.stage||'',item.database_error||''])];
  const blob=new Blob(['\uFEFF'+rows.map(row=>row.map(quote).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'});
  const url=URL.createObjectURL(blob),anchor=document.createElement('a');
  anchor.href=url;anchor.download=(String(data.id||'sdd-log').replace(/[^a-z0-9_.-]/gi,'_')||'sdd-log')+'.csv';
@@ -546,7 +592,7 @@ function LogViewer(){
  useEffect(()=>{let live=true;if(!selected){setData(null);return()=>{live=false;};}setBusy(true);api('logs/'+encodeURIComponent(selected)).then(r=>{if(live){setData(r);setError('');}}).catch(e=>{if(live)setError(e.message);}).finally(()=>{if(live)setBusy(false);});return()=>{live=false;};},[selected]);
  const options=files.map(f=>h('option',{key:f.id,value:f.id},displayDate(f.created_at)+' · '+(f.size_bytes<1024?'น้อยกว่า 1 KB':Math.round(f.size_bytes/1024)+' KB')));
  const current=data?.id===selected?data:null;
- const entries=current&&h('div',{className:'sdd-log-entries'},data.items.map((item,i)=>h('article',{key:item.occurred_at+'-'+i,className:'sdd-log-entry'},h('span',{className:'sdd-status needs_review'},item.level),h('strong',null,item.event),h('time',null,displayDate(item.occurred_at)),item.request_id&&h('code',null,item.request_id))),!data.items.length&&h('p',null,'ไม่มีเหตุการณ์ที่แสดงได้ในไฟล์นี้'),data.truncated&&h('small',null,'ไฟล์มีเหตุการณ์มากกว่าที่หน้าแสดง รายการที่ดาวน์โหลดอาจไม่ครบทั้งไฟล์'));
+ const entries=current&&h('div',{className:'sdd-log-entries'},data.items.map((item,i)=>h('article',{key:item.occurred_at+'-'+i,className:'sdd-log-entry'},h('span',{className:'sdd-status needs_review'},item.level),h('strong',null,item.event),h('time',null,displayDate(item.occurred_at)),item.request_id&&h('code',null,item.request_id),item.stage&&h('small',null,'ขั้นตอน '+item.stage+' · ฐานข้อมูล '+(item.database_error||'unknown')))),!data.items.length&&h('p',null,'ไม่มีเหตุการณ์ที่แสดงได้ในไฟล์นี้'),data.truncated&&h('small',null,'ไฟล์มีเหตุการณ์มากกว่าที่หน้าแสดง รายการที่ดาวน์โหลดอาจไม่ครบทั้งไฟล์'));
  return h('section',{className:'sdd-health sdd-log-viewer','aria-label':'บันทึกเหตุการณ์ทางเทคนิค'},
   h('div',{className:'sdd-inspection-heading'},h('h3',null,'บันทึกเหตุการณ์ทางเทคนิค'),h('button',{disabled:busy,onClick:()=>{setSelected('');setData(null);setTick(t=>t+1);}},busy?'กำลังอ่าน…':'โหลดรายการใหม่')),
   h('p',null,'สำหรับผู้ดูแลตรวจปัญหาของ SoundDD · เก็บไฟล์ 30 วัน · แสดงเฉพาะข้อมูลที่จำเป็น ไม่เกิน 200 เหตุการณ์ต่อไฟล์'),
