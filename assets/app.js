@@ -168,6 +168,7 @@ function CacheSettings({jobId}={}){
    dispatch_enabled:next.dispatch_enabled,
    dry_run:next.dry_run,
    extra_urls:next.extra_urls,
+   purge_page_urls:next.purge_page_urls,
   });
   if(!live.current)return;
   cfg.cacheCapture=result.settings.capture_enabled;
@@ -349,6 +350,11 @@ function CacheSettings({jobId}={}){
    h('details',{className:'sdd-cache-advanced'},
     h('summary',null,'หน้าที่อัปเดต'),
     h('p',{className:'sdd-plan-help'},'ครอบคลุมการแก้ราคาผ่าน SoundDD รวมถึงตอนโปรเริ่มและหมดเวลา ระบบรวมหน้าสินค้า หน้าร้าน หมวดหมู่ และหน้าแรก'),
+    h('label',null,'วิธีล้างแคชหน้าสินค้าและหน้าเฉพาะ',
+     h('select',{value:form.purge_page_urls?'url':'prefix','aria-describedby':'sdd-cache-page-purge-help',onChange:e=>change('purge_page_urls',e.target.value==='url')},
+      h('option',{value:'prefix'},'ตามเส้นทางเมื่อรองรับ'),
+      h('option',{value:'url'},'เฉพาะ URL ของหน้า'))),
+    h('p',{id:'sdd-cache-page-purge-help',className:'sdd-plan-help'},'เลือกเฉพาะ URL เมื่อยืนยันว่า Cache Rules ของหน้าที่เกี่ยวข้องใช้ URL และประเภทอุปกรณ์ที่ระบบรองรับ ถ้ามีภาษา ประเทศ คุกกี้ หรือ query หลายแบบ ให้ตรวจ cache key ก่อนเปิดใช้ หน้าร้านและหน้าหมวดหมู่ยังล้างตามเส้นทางเมื่อรองรับ'),
     data.discovered_pages?.length>0&&h('details',null,h('summary',null,'หน้าที่ตรวจพบอัตโนมัติ '+data.discovered_pages.length+' หน้า'),
      h('ul',null,data.discovered_pages.map(item=>h('li',{key:item.url},h('a',{href:item.url,target:'_blank',rel:'noopener noreferrer'},item.title||item.url))))),
     h('label',null,'URL หน้าพิเศษเพิ่มเติม (ใส่ URL ละ 1 บรรทัด)',

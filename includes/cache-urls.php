@@ -34,6 +34,9 @@ final class CacheURLs {
         // Root prefixes would invalidate the whole site; plain query permalinks need exact URLs.
         return !empty($u['path']) && $u['path']!=='/' && !isset($u['query']) && str_ends_with($u['path'],'/');
     }
+    private static function archiveTarget(string $url, int $pages): array {
+        return self::prefixable($url) ? ['url'=>$url,'pages'=>1,'kind'=>'prefix'] : ['url'=>$url,'pages'=>$pages];
+    }
     public static function snapshot(\WC_Product $p, array $settings): array {
         $parent = $p->is_type('variation') ? $p->get_parent_id() : $p->get_id();
         $product = get_permalink($parent); $entries = [];
@@ -41,7 +44,7 @@ final class CacheURLs {
         $entries[$product] = ['url'=>$product,'pages'=>1];
         $pages = max(1,(int)(wp_count_posts('product')->publish ?? 0)); // Safe upper bound for legacy query-based archives.
         $shop = wc_get_page_permalink('shop');
-        if ($shop && wc_get_page_id('shop') > 0) { $entries[$shop] = ['url'=>$shop,'pages'=>$pages]; }
+        if ($shop && wc_get_page_id('shop') > 0) { $entries[$shop] = self::archiveTarget($shop,$pages); }
         $taxonomies = ['product_cat', 'product_tag'];
         if (taxonomy_exists('product_brand')) { $taxonomies[] = 'product_brand'; }
         foreach ($taxonomies as $taxonomy) {
@@ -54,14 +57,19 @@ final class CacheURLs {
             foreach (array_unique($ids) as $id) {
                 $url = get_term_link((int)$id,$taxonomy);
                 if (is_wp_error($url)) { throw new \RuntimeException('cache_mapping'); }
-                $entries[$url] = ['url'=>$url,'pages'=>$pages];
+                $entries[$url] = self::archiveTarget($url,$pages);
             }
         }
         $entries[home_url('/')] ??= ['url'=>home_url('/'),'pages'=>1];
         foreach (CacheDiscovery::urls($settings['dry_run'], $p->get_id(), $parent) as $page) { $entries[$page['url']] ??= ['url'=>$page['url'],'pages'=>1]; }
         foreach ($settings['extra_urls'] as $url) { $entries[$url] ??= ['url'=>$url,'pages'=>1]; }
         foreach ($entries as $entry) { if (!self::allowed($entry['url'],$settings['dry_run'])) { throw new \RuntimeException('cache_mapping'); } }
-        foreach ($entries as &$entry) { if (self::prefixable($entry['url'])) { $entry['kind']='prefix'; $entry['pages']=1; } } unset($entry);
+        if (empty($settings['purge_page_urls'])) {
+            foreach ($entries as &$entry) {
+                if (self::prefixable($entry['url'])) { $entry['kind']='prefix'; $entry['pages']=1; }
+            }
+            unset($entry);
+        }
         return ['entries'=>array_values($entries),'devices'=>['','desktop','mobile','tablet'],'zone'=>CloudflareClient::zone(),'home'=>home_url('/'),'pagination_base'=>$GLOBALS['wp_rewrite']->pagination_base ?? 'page','pretty'=>(bool)get_option('permalink_structure')];
     }
     /** Flat cursor across archive pages and device variants; returns at most $limit targets. */

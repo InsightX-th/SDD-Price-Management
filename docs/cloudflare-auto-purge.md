@@ -84,9 +84,9 @@ Cloudflare รับคำขอแล้วไม่ได้ยืนยัน
 - outbox เขียนพร้อมราคาและประวัติใน transaction เดียวกัน; การส่ง HTTP เกิดหลัง COMMIT
 - เมื่อเก็บรายการไม่สำเร็จ การบันทึกราคานั้นจะถูก rollback เพื่อไม่ให้ราคาเปลี่ยนโดยไม่มีงานอัปเดตหน้าร้าน
 - Action Scheduler ประมวลผล และ WP-Cron recovery ช่วยปลุกงานที่ยังค้าง
-- ใช้ purge by prefix สำหรับเส้นทางที่ปลอดภัย ครอบคลุม pagination และ cache-key variants; ไม่ใช้ prefix ที่เป็นรากเว็บไซต์
-- Root/query URLs ใช้ exact URL พร้อม no-header และ `CF-Device-Type` ทั้งสามค่า; custom keys อื่นบน root/query URLs ยังต้องตรวจแยก
-- รวมเป้าหมายไม่เกิน 100 ต่อรอบ แยก API requests สำหรับ files/prefixes; หากส่วนใดล้มเหลว retry ทั้ง batch ได้โดยไม่เปลี่ยนราคา เคารพ `Retry-After` สำหรับ 429
+- โหมดตามเส้นทางใช้ prefix กับ path ที่รองรับ โหมดเฉพาะ URL ใช้ prefix กับหน้าร้านและ archive ของหมวดหมู่ แท็ก หรือแบรนด์ที่รองรับ เพื่อครอบคลุม pagination
+- เป้าหมายแบบ exact URL ส่ง URL เดิมพร้อมตัวเลือกไม่มี header และ `CF-Device-Type` ทั้งสามค่า หากมี query หรือมิติอื่นใน cache key ให้ผู้ดูแลตรวจ Cache Rules และรายการเป้าหมายก่อนใช้งาน
+- ส่งไม่เกิน 20 เป้าหมายต่อรอบ แยก API requests สำหรับ files กับ prefixes รวมเป้าหมายซ้ำในรอบเดียวกัน และเคารพ `Retry-After` สำหรับ 429
 - Connection API ใช้ `manage_options`, cookie + nonce; token ใช้ AES-256-GCM กับคีย์จาก WordPress auth salt เก็บ option แบบไม่ autoload; เมื่อเปลี่ยน salts ต้องกรอก token ใหม่
 - ยังไม่รองรับการค้นหา dependency ของ shortcode/widget และ query filter ที่ถูก cache โดยอัตโนมัติ
 - `accepted` แปลว่า Cloudflare รับคำขอแล้ว ไม่ได้ตรวจ HTML ราคาปลายทาง
