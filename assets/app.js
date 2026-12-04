@@ -2069,11 +2069,11 @@ function DebugApiHistory({kind}){
  }
  const disabled=busy||saving;
  const headings=['เวลา','คำขอ','HTTP','ระยะเวลา',...(cloudflare?['ผลการส่ง','ที่มาและเป้าหมาย']:[])];
- function jobLink(id){
+ function cacheSettingsLink(id=''){
   const url=new URL(cfg.workspaceUrl);
   url.searchParams.set('view','setup');
-  url.searchParams.set('debug_job',id);
-  return h('a',{key:id,href:url.href},'งาน #'+id);
+  if(id)url.searchParams.set('debug_job',id);
+  return url.href;
  }
  return h('section',{className:'sdd-health sdd-debug-history','aria-label':title},
   h('div',{className:'sdd-inspection-heading'},h('h2',null,title),
@@ -2093,11 +2093,15 @@ function DebugApiHistory({kind}){
    h('table',null,h('thead',null,h('tr',null,headings.map(label=>h('th',{key:label,scope:'col'},label)))),
     h('tbody',null,data.items.map(row=>h('tr',{key:row.id},
      h('td',null,displayDate(Number(row.occurred))),h('td',null,h('code',null,row.method+' '+row.route)),
-     h('td',null,Number(row.status)||'—'),h('td',null,Number(row.duration_ms).toLocaleString('th-TH')+' ms'),
-     cloudflare&&h('td',null,({accepted:'Cloudflare ตอบรับ',rejected:'Cloudflare ไม่ตอบรับ',unconfirmed:'พยายามส่งแล้ว · ยังยืนยันผลไม่ได้'})[row.outcome]),
+     h('td',null,Number(row.status)||'—'),h('td',null,row.outcome==='started'?'—':Number(row.duration_ms).toLocaleString('th-TH')+' ms'),
+     cloudflare&&h('td',null,({started:'เริ่มเรียก API · ยังไม่มีผลที่บันทึก',accepted:'Cloudflare ตอบรับ',rejected:'Cloudflare ไม่ตอบรับ',unconfirmed:'พยายามส่งแล้ว · ยังยืนยันผลไม่ได้'})[row.outcome]),
      cloudflare&&h('td',null,row.origin==='connection'?'ตรวจการเชื่อมต่อ':'คิวอัปเดตราคาหน้าร้าน',
       h('small',null,row.target_kind==='prefixes'?'Prefix':'URL',' · ',row.target_count,' เป้าหมาย'),
-      row.job_ids.length>0&&h('div',{className:'sdd-debug-job-links'},row.job_ids.map(jobLink))))))))
+      row.job_ids.length>0&&h('div',{className:'sdd-debug-job-links'},row.job_ids.map(id=>h('a',{key:id,href:cacheSettingsLink(id)},'งาน #'+id)))))))))
+   :cloudflare&&!status&&page===1?h('div',null,
+    h('p',null,({disabled:'ระบบอัปเดตราคาหน้าร้านยังปิดอยู่',dry_run:'อยู่ในโหมดทดลอง คิวจะจำลองการส่ง',paused:'กำลังพักส่งคำขอ',paused_error:'พักส่งคำขอ กรุณาตรวจการเชื่อมต่อ Cloudflare',unavailable:'ระบบส่งคำขอเบื้องหลังไม่พร้อม',stalled:'งานส่งคำขอเบื้องหลังล่าช้า'})[data.queue_state]
+     ||(data.queue_pending>0?'มีงานในคิว '+data.queue_pending+' รายการ และยังไม่มีประวัติการเรียก Purge':'ยังไม่มีประวัติการเรียก Purge')),
+    cfg.canSettings&&h('a',{href:cacheSettingsLink()},'เปิดตั้งค่าการอัปเดตราคาหน้าร้าน'))
    :h('p',null,'ยังไม่มีรายการตรงกับตัวกรอง')),
   data&&(page>1||data.has_more)&&h('nav',{className:'sdd-pagination','aria-label':'แบ่งหน้า '+title},
    h('button',{type:'button',disabled:disabled||page<=1,onClick:()=>setPage(n=>n-1)},'ก่อนหน้า'),h('span',null,'หน้า '+page),

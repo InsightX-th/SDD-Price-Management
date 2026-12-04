@@ -97,10 +97,10 @@ final class DebugHistory {
         return $response;
     }
 
-    public static function cloudflare(string $origin, array $jobs, string $kind, int $count, int $status, bool $accepted, int|float $start): void {
+    public static function startCloudflare(string $origin, array $jobs, string $kind, int $count, int|float $start): int {
         $ids = array_values(array_unique(array_filter(array_map('intval', $jobs), static fn(int $id): bool => $id > 0)));
-        self::append('cloudflare', 'POST', '/client/v4/zones/{zone}/purge_cache', $status, $start, [
-            'outcome' => $accepted ? 'accepted' : ($status ? 'rejected' : 'unconfirmed'),
+        return self::append('cloudflare', 'POST', '/client/v4/zones/{zone}/purge_cache', 0, $start, [
+            'outcome' => 'started',
             'origin' => $origin === 'connection' ? 'connection' : 'queue',
             'target_kind' => $kind === 'prefixes' ? 'prefixes' : 'files',
             'target_count' => $count,
@@ -108,20 +108,42 @@ final class DebugHistory {
         ]);
     }
 
-    private static function append(string $kind, string $method, string $route, int $status, int|float $start, array $details = []): void {
+    public static function finishCloudflare(int $id, int $status, bool $accepted, int|float $start): void {
+        if (!$id) { return; }
         global $wpdb;
         try {
-            if (!self::ready()) { return; }
             $previous = $wpdb->suppress_errors();
             try {
-                $wpdb->insert(self::table(), [
-                    'kind' => $kind, 'method' => $method, 'route' => $route, 'status' => max(0, min(599, $status)),
-                    'occurred' => time(), 'duration_ms' => (int)min(4294967295, max(0, (hrtime(true) - $start) / 1000000)),
-                ] + $details);
+                $wpdb->update(self::table(), [
+                    'status' => max(0, min(599, $status)),
+                    'duration_ms' => self::duration($start),
+                    'outcome' => $accepted ? 'accepted' : ($status ? 'rejected' : 'unconfirmed'),
+                ], ['id' => $id, 'kind' => 'cloudflare', 'outcome' => 'started']);
             } finally {
                 $wpdb->suppress_errors($previous);
             }
-        } catch (\Throwable) { /* Debug storage must not interrupt a request or queue dispatch. */ }
+        } catch (\Throwable) { /* Debug storage must not interrupt dispatch. */ }
+    }
+
+    private static function duration(int|float $start): int {
+        return (int)min(4294967295, max(0, (hrtime(true) - $start) / 1000000));
+    }
+
+    private static function append(string $kind, string $method, string $route, int $status, int|float $start, array $details = []): int {
+        global $wpdb;
+        try {
+            if (!self::ready()) { return 0; }
+            $previous = $wpdb->suppress_errors();
+            try {
+                $inserted = $wpdb->insert(self::table(), [
+                    'kind' => $kind, 'method' => $method, 'route' => $route, 'status' => max(0, min(599, $status)),
+                    'occurred' => time(), 'duration_ms' => self::duration($start),
+                ] + $details);
+                return $inserted === 1 ? (int)$wpdb->insert_id : 0;
+            } finally {
+                $wpdb->suppress_errors($previous);
+            }
+        } catch (\Throwable) { return 0; }
     }
 
     private static function restEnabled(): bool {
@@ -179,7 +201,13 @@ final class DebugHistory {
         unset($item);
         $routes = $kind === 'rest' ? array_keys(self::$routes) : [];
         sort($routes, SORT_STRING);
-        return ['items' => $items, 'has_more' => count($rows) > self::PAGE_SIZE, 'routes' => $routes, 'enabled' => $kind === 'cloudflare' || self::restEnabled()];
+        $result = ['items' => $items, 'has_more' => count($rows) > self::PAGE_SIZE, 'routes' => $routes, 'enabled' => $kind === 'cloudflare' || self::restEnabled()];
+        if ($kind === 'cloudflare' && $items === [] && $status === '' && $page === '1') {
+            $queue = CachePurge::summary();
+            $result['queue_state'] = $queue['operational_state'];
+            $result['queue_pending'] = $queue['pending'];
+        }
+        return $result;
     }
 
     public static function prune(): void {
