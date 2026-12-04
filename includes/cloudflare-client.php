@@ -85,7 +85,7 @@ final class CloudflareClient {
         $environment = wp_get_environment_type();
         // Nonexistent, single public URL: verify purge permission without clearing live product pages.
         $url=set_url_scheme(home_url('/sdd-connection-check-'.wp_generate_uuid4().'/'),'https');
-        $r=self::request($zone,$token,['files'=>[$url]]);
+        $r=self::request($zone,$token,['files'=>[$url]], 'connection', []);
         if (!$r['ok']) {
             self::invalidateVerification($previouslyVerified, $zone, $token, $r['code']);
             return self::connectionError($r['code']);
@@ -104,7 +104,7 @@ final class CloudflareClient {
         return ['ok'=>true,'connection'=>self::connection()];
     }
     public static function configured(): bool { return preg_match('/^[a-f0-9]{32}$/D', self::zone()) === 1 && self::token() !== ''; }
-    public static function purge(array $files, ?string $expectedZone = null): array {
+    public static function purge(array $files, ?string $expectedZone = null, array $jobIds = []): array {
         $verification = (array)get_option('sdd_cf_connection', []);
         $zone = self::zone();
         $token = self::token();
@@ -120,7 +120,7 @@ final class CloudflareClient {
             else { $groups['files'][]=$file; }
         }
         foreach ($groups as $kind=>$values) {
-            $r = self::request($zone, $token, [$kind=>array_values(array_unique($values,SORT_REGULAR))]);
+            $r = self::request($zone, $token, [$kind=>array_values(array_unique($values,SORT_REGULAR))], 'queue', $jobIds);
             if (!$r['ok']) {
                 self::invalidateVerification($verification, $zone, $token, $r['code']);
                 return $r;
@@ -128,15 +128,23 @@ final class CloudflareClient {
         }
         return ['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0];
     }
-    private static function request(string $zone, string $token, array $payload): array {
+    private static function request(string $zone, string $token, array $payload, string $origin, array $jobIds): array {
+        $start = hrtime(true);
         $r = wp_remote_post('https://api.cloudflare.com/client/v4/zones/' . $zone . '/purge_cache', [
             'timeout'=>12, 'redirection'=>0, 'sslverify'=>true,
             'headers'=>['Authorization'=>'Bearer ' . $token,'Content-Type'=>'application/json'],
             'body'=>wp_json_encode($payload), 'limit_response_size'=>65536,
         ]);
-        if (is_wp_error($r)) { return ['ok'=>false,'permanent'=>false,'code'=>'network','retry_after'=>0]; }
-        $http = wp_remote_retrieve_response_code($r); $body = json_decode(wp_remote_retrieve_body($r), true);
-        if ($http >= 200 && $http < 300 && is_array($body) && ($body['success'] ?? null) === true && empty($body['errors'])) { return ['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0]; }
+        $networkError = is_wp_error($r);
+        $http = $networkError ? 0 : (int)wp_remote_retrieve_response_code($r);
+        $body = $networkError ? null : json_decode(wp_remote_retrieve_body($r), true);
+        $accepted = $http >= 200 && $http < 300 && is_array($body) && ($body['success'] ?? null) === true && empty($body['errors']);
+        if (class_exists(DebugHistory::class)) {
+            $kind = array_key_first($payload);
+            DebugHistory::cloudflare($origin, $jobIds, $kind, count($payload[$kind]), $http, $accepted, $start);
+        }
+        if ($networkError) { return ['ok'=>false,'permanent'=>false,'code'=>'network','retry_after'=>0]; }
+        if ($accepted) { return ['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0]; }
         $header = (string)wp_remote_retrieve_header($r, 'retry-after');
         $after = ctype_digit($header) ? (int)$header : ($header !== '' ? max(0, (int)strtotime($header) - time()) : 0);
         return ['ok'=>false,'permanent'=>in_array($http,[400,401,403,404,422],true), 'code'=>'cloudflare_' . (int)$http, 'retry_after'=>$after];
