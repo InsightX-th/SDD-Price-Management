@@ -79,7 +79,7 @@ function apiTextLog(rows,cloudflare){
   utcLogTime(row.occurred),row.method,row.route,
   Number(row.status)>0?'http='+row.status:'http=-',
   row.outcome!=='started'?'duration_ms='+row.duration_ms:'',
-  ...(cloudflare?['result='+row.outcome,'source='+row.origin,'kind='+row.target_kind,'targets='+row.target_count,
+  ...(cloudflare?['result='+row.outcome,'source='+row.origin,'kind='+row.target_kind,row.target_kind==='everything'?'scope=zone':'targets='+row.target_count,
    row.run_id?'run_id='+row.run_id:'',
    row.job_ids.length?'job_ids='+row.job_ids.join(','):'']:[])
  ].filter(Boolean).join(' ')).join('\n');
@@ -168,10 +168,11 @@ function CacheBacklogPanel({enabled,busy,load,execute,run}){
  const active=run?.state==='running', paused=run?.state==='paused';
  const stateLabel=({
   running:run?.worker_started_at&&Date.now()/1000-run.worker_started_at>90?'รอบส่งยังไม่มีผลจบ':run?.next_at>Date.now()/1000?'รอรอบถัดไป':'กำลังทยอยส่ง',
-  paused:'พักการทยอยส่งแล้ว',finished:'จบการทยอยส่ง',stopped:'ยุติรอบนี้แล้ว',
+  paused:'พักการทยอยส่งแล้ว',finished:'จบรอบส่งเฉพาะ URL',stopped:'ยุติรอบนี้แล้ว',
  })[run?.state];
  const reason=({
   single_round:'ครบหนึ่งคำขอแล้ว ตรวจผลก่อนส่งต่อ',manual:'ผู้ดูแลสั่งหยุดส่ง',
+  urls_complete:'ไม่มี URL ที่ส่งต่อได้ในรอบนี้ งานที่ต้องตรวจสอบและ Prefix ยังอยู่ในคิว',
   interrupted:'รอบก่อนหน้าไม่บันทึกผลจบ ตรวจ Debug ก่อนส่งต่อ',
   queue_read:'อ่านคิวไม่สำเร็จ ตรวจ Debug ก่อนส่งต่อ',
   worker_failure:'ตัวส่งทำงานไม่จบ ตรวจ Debug ก่อนส่งต่อ',
@@ -196,7 +197,7 @@ function CacheBacklogPanel({enabled,busy,load,execute,run}){
  }
  return h('section',{className:'sdd-cache-backlog','aria-label':'ทยอยส่งงานค้าง'},
   h('h4',null,'ทยอยส่งงานค้าง'),
-  h('p',null,'ส่งเฉพาะงานในขอบเขตที่ตรวจไว้ เว้นอย่างน้อย 1 นาทีต่อคำขอ ส่งได้สูงสุด 10 URL หรือ 1 Prefix ต่อคำขอ'),
+  h('p',null,'ส่งเฉพาะเป้าหมายแบบ URL ในงานค้าง สูงสุด 10 เป้าหมายต่อคำขอ เว้นอย่างน้อย 1 นาทีระหว่างคำขอ'),
   run&&h('div',{role:'status'},
    h('strong',null,stateLabel),h('p',null,'ขอบเขตถึงงาน #'+run.upper+(reason?' · '+reason:'')),
    active&&run.next_at>Date.now()/1000&&h('p',null,'ส่งได้อีกครั้งหลัง '+displayDate(run.next_at)),
@@ -210,7 +211,8 @@ function CacheBacklogPanel({enabled,busy,load,execute,run}){
   !active&&!paused&&!preview&&h('button',{type:'button',disabled:busy||!enabled,onClick:openPreview},'ตรวจงานก่อนทยอยส่ง'),
   !active&&!paused&&preview&&h('div',{className:'sdd-cache-backlog-preview'},
    h('strong',null,'งานที่จะพิจารณาถึง #'+preview.upper),scope(preview.counts),
-   h('p',null,'เป้าหมายที่เตรียมแล้วแบบไม่ซ้ำ '+preview.counts.prepared_unique.toLocaleString('th-TH')+' เป้าหมาย · ยังเตรียมไม่ครบ '+preview.counts.unprepared.toLocaleString('th-TH')+' งาน'),
+   h('p',null,'เป้าหมาย URL ที่เตรียมแล้วแบบไม่ซ้ำ '+preview.counts.prepared_unique.toLocaleString('th-TH')+' เป้าหมาย · ยังเตรียมไม่ครบ '+preview.counts.unprepared.toLocaleString('th-TH')+' งาน'),
+   h('p',null,'งานที่มีเป้าหมายอื่นที่เตรียมแล้ว เช่น Prefix '+(preview.counts.jobs_with_other_targets||0).toLocaleString('th-TH')+' งาน เป้าหมายเหล่านี้จะยังอยู่ในคิว'),
    h('p',null,'งานที่ต้องตรวจสอบและงานใหม่หลังขอบเขตนี้จะรอไว้'),
    h('div',{className:'sdd-actions'},cadence(),
     h('button',{type:'button',className:'sdd-primary',disabled:busy||!enabled||preview.counts.ready+preview.counts.waiting===0,onClick:start},'ยืนยันทยอยส่ง'),
@@ -2210,6 +2212,65 @@ function DebugHealth(){
   h(HealthPanel,{data,error,busy,onRefresh:()=>setRefresh(n=>n+1)}),
   data?.cache_queue&&h('section',{className:'sdd-health'},h('h3',null,'คิวอัปเดตราคาหน้าร้าน'),data.cache_queue.state==='disabled'&&!data.cache_queue.counts?.total?h('p',null,'ยังไม่เปิดใช้งานคิว'):h(CacheQueueSummary,{data:data.cache_queue,showTextLog:true})));
 }
+function CloudflareProbe({onResult}){
+ const [id,setId]=useState(''),[preview,setPreview]=useState(null),[result,setResult]=useState(null);
+ const [busy,setBusy]=useState(false),[error,setError]=useState('');
+ const running=useRef(false);
+ const valid=/^[1-9][0-9]{0,17}$/.test(id.trim());
+ async function check(send){
+  if(running.current||!valid||(send&&!preview))return;
+  running.current=true;setBusy(true);setError('');setResult(null);
+  try{
+   const response=await api('debug/cloudflare-test/'+id.trim(),send?{url:preview.url}:undefined);
+   if(send){setResult(response);onResult();}else setPreview(response);
+  }catch(err){setError(err.message);if(send)onResult();}
+  finally{running.current=false;setBusy(false);}
+ }
+ return h('details',{className:'sdd-cache-backlog sdd-cloudflare-probe'},
+  h('summary',null,'ทดสอบล้างแคชหน้าสินค้า'),
+  h('p',null,'ส่ง Purge จริงเฉพาะ URL ที่ยืนยัน ใช้การเชื่อมต่อ Cloudflare ที่บันทึกไว้'),
+  h('div',{className:'sdd-audit-tools'},
+   h('label',null,'ID สินค้าหรือตัวเลือกสินค้า ',h('input',{inputMode:'numeric',maxLength:18,value:id,disabled:busy,
+    onChange:e=>{setId(e.target.value);setPreview(null);setResult(null);setError('');}})),
+   h('button',{type:'button',disabled:busy||!valid,onClick:()=>check(false)},'ตรวจ URL')),
+  preview&&h('div',null,h('p',null,preview.name,' · ',h('code',null,preview.url)),
+   h('button',{type:'button',className:'sdd-primary',disabled:busy,onClick:()=>check(true)},'ยืนยันส่ง Purge จริง')),
+  busy&&h('p',{role:'status'},'กำลังตรวจ…'),
+  error&&h('p',{role:'alert',className:'sdd-error'},error),
+  result&&h('div',{role:'status'},
+   h('p',null,result.ok?'Cloudflare รับคำขอแล้ว':result.http_status?'Cloudflare ไม่ตอบรับคำขอ':'ยังไม่ได้ผล HTTP จาก Cloudflare',
+    result.http_status?' · HTTP '+result.http_status:''),
+   result.code&&h('p',null,cacheRemedy(result.code)),
+   result.ok&&h('a',{href:result.url,target:'_blank',rel:'noopener noreferrer'},'เปิดหน้าสินค้าเพื่อตรวจราคา')));
+}
+function CloudflareZonePurge({onResult}){
+ const [confirmation,setConfirmation]=useState(''),[result,setResult]=useState(null);
+ const [busy,setBusy]=useState(false),[error,setError]=useState('');
+ const running=useRef(false);
+ const host=cfg.homeUrl?new URL(cfg.homeUrl).hostname:'';
+ async function submit(event){
+  event.preventDefault();
+  if(running.current||!host||confirmation.trim()!==host)return;
+  running.current=true;setBusy(true);setError('');setResult(null);
+  try{
+   setResult(await api('debug/cloudflare-purge-all',{hostname:confirmation.trim()}));
+   setConfirmation('');
+  }catch(err){setError(err.message);}
+  finally{running.current=false;setBusy(false);onResult();}
+ }
+ return h('details',{className:'sdd-cache-backlog'},
+  h('summary',null,'ล้างแคชทั้งเว็บไซต์'),
+  h('p',null,'ล้างแคช Cloudflare ทั้ง Zone รวมทุกโดเมนย่อยที่อยู่ใน Zone เดียวกัน หน้าร้านอาจช้าลงระหว่างสร้างแคชใหม่'),
+  h('form',{onSubmit:submit},
+   h('div',{className:'sdd-audit-tools'},
+    h('label',null,'พิมพ์ ',h('code',null,host),' เพื่อยืนยัน',
+     h('input',{type:'text',value:confirmation,autoComplete:'off',autoCapitalize:'none',spellCheck:false,
+      disabled:busy,'aria-label':'พิมพ์โดเมนเพื่อยืนยันการล้างแคชทั้ง Zone',onChange:e=>setConfirmation(e.target.value)})),
+    h('button',{type:'submit',className:'sdd-primary',disabled:busy||!host||confirmation.trim()!==host},busy?'กำลังส่ง…':'ยืนยันล้างแคชทั้ง Zone'))),
+  error&&h('p',{role:'alert',className:'sdd-error'},error),
+  result&&h('div',{role:'status'},h('p',null,result.ok?'Cloudflare รับคำขอล้างแคชทั้ง Zone แล้ว':result.http_status?'Cloudflare ไม่ตอบรับคำขอ':'ยังไม่ได้ผล HTTP จาก Cloudflare',
+   result.http_status?' · HTTP '+result.http_status:''),result.code&&h('p',null,cacheRemedy(result.code))));
+}
 function DebugApiHistory({kind}){
  const cloudflare=kind==='cloudflare',title=cloudflare?'Cloudflare Purge':'API ของ SoundDD';
  const [data,setData]=useState(null),[busy,setBusy]=useState(true),[saving,setSaving]=useState(false);
@@ -2240,6 +2301,7 @@ function DebugApiHistory({kind}){
  }
  const disabled=busy||saving;
  const headings=['เวลา','คำขอ','HTTP','ระยะเวลา',...(cloudflare?['ผลการส่ง','ที่มาและเป้าหมาย']:[])];
+ function refreshAfterPurge(){setRunFilter('');setStatus('');setPage(1);setRefresh(n=>n+1);}
  function cacheSettingsLink(id=''){
   const url=new URL(cfg.workspaceUrl);
   url.searchParams.set('view','setup');
@@ -2254,6 +2316,8 @@ function DebugApiHistory({kind}){
      h('button',{type:'button','aria-pressed':view==='table',onClick:()=>setView('table')},'ตาราง')),
     h('button',{type:'button',disabled,onClick:()=>setRefresh(n=>n+1)},'รีเฟรช'))),
   h('p',null,cloudflare?'แสดงคำขอที่ WordPress เรียกเพื่อส่งไปยัง Cloudflare ผลตอบรับและราคาที่ผู้ซื้อเห็นตรวจแยกกันได้':'แสดงคำขอที่ WordPress จับคู่กับเส้น API ของ SoundDD ได้',' · เก็บย้อนหลัง 7 วัน'),
+  cloudflare&&cfg.canManageCache&&h(CloudflareProbe,{onResult:refreshAfterPurge}),
+  cloudflare&&cfg.canManageCache&&h(CloudflareZonePurge,{onResult:refreshAfterPurge}),
   runFilter&&h('p',null,'รอบทยอยส่ง ',h('code',null,runFilter),' ',
    h('button',{type:'button',onClick:()=>{setRunFilter('');setPage(1);}},'แสดงทุกรอบ')),
   !cloudflare&&data&&h('p',{role:'status'},data.enabled?'กำลังบันทึกคำขอ REST':'ปิดการบันทึกคำขอ REST อยู่',
@@ -2274,8 +2338,8 @@ function DebugApiHistory({kind}){
      h('td',null,displayDate(Number(row.occurred))),h('td',null,h('code',null,row.method+' '+row.route)),
      h('td',null,Number(row.status)||'—'),h('td',null,row.outcome==='started'?'—':Number(row.duration_ms).toLocaleString('th-TH')+' ms'),
      cloudflare&&h('td',null,({started:'เริ่มเรียก API · ยังไม่มีผลที่บันทึก',accepted:'Cloudflare ตอบรับ',rejected:'Cloudflare ไม่ตอบรับ',unconfirmed:'พยายามส่งแล้ว · ยังยืนยันผลไม่ได้'})[row.outcome]),
-     cloudflare&&h('td',null,row.origin==='connection'?'ตรวจการเชื่อมต่อ':row.origin==='backlog'?'ทยอยส่งงานค้าง':'คิวอัปเดตราคาหน้าร้าน',
-      h('small',null,row.target_kind==='prefixes'?'Prefix':'URL',' · ',row.target_count,' เป้าหมาย'),
+     cloudflare&&h('td',null,row.origin==='connection'?'ตรวจการเชื่อมต่อ':row.origin==='backlog'?'ทยอยส่งงานค้าง':row.origin==='probe'?'ทดสอบจากปุ่ม':row.origin==='purge_all'?'ล้างแคชทั้ง Zone':'คิวอัปเดตราคาหน้าร้าน',
+      row.target_kind!=='everything'&&h('small',null,row.target_kind==='prefixes'?'Prefix':'URL',' · ',row.target_count,' เป้าหมาย'),
       row.job_ids.length>0&&h('div',{className:'sdd-debug-job-links'},row.job_ids.map(id=>h('a',{key:id,href:cacheSettingsLink(id)},'งาน #'+id))))))))))
    :cloudflare&&!runFilter&&!status&&page===1?h('div',null,
     h('p',null,({disabled:'ระบบอัปเดตราคาหน้าร้านยังปิดอยู่',dry_run:'อยู่ในโหมดทดลอง คิวจะจำลองการส่ง',paused:'กำลังพักส่งคำขอ',paused_error:'พักส่งคำขอ กรุณาตรวจการเชื่อมต่อ Cloudflare',unavailable:'ระบบส่งคำขอเบื้องหลังไม่พร้อม',stalled:'งานส่งคำขอเบื้องหลังล่าช้า'})[data.queue_state]

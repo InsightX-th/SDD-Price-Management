@@ -38,6 +38,18 @@ final class CacheBacklog {
         return " AND {$column}id<=" . (int)$run['upper'] . " AND {$column}mode='live'";
     }
 
+    /** Only saved URL payloads belong to a paced run. Prefix coverage stays pending. */
+    public static function urlTarget(): string {
+        return "(CASE WHEN JSON_VALID(t.payload_json) THEN JSON_EXTRACT(t.payload_json,'$.kind') IS NULL ELSE 0 END)";
+    }
+
+    private static function hasUrlWork(): string {
+        $targets = CacheSchema::table('targets');
+        $url = self::urlTarget();
+        return "(j.enumerated=0 OR EXISTS (SELECT 1 FROM $targets t WHERE t.outbox_id=j.id
+            AND t.status IN ('pending','processing','retry_wait') AND $url))";
+    }
+
     public static function compatible(array $run, array $settings): bool {
         return !$settings['dispatch_enabled'] && !$settings['dry_run'] && $run['zone'] === CloudflareClient::zone()
             && $run['home'] === home_url('/') && CachePurge::liveVerified() && CloudflareClient::configured()
@@ -76,7 +88,7 @@ final class CacheBacklog {
                     $next['reason'] = $reason;
                 } elseif (!self::remaining($run)) {
                     $next['state'] = 'finished';
-                    $next['reason'] = '';
+                    $next['reason'] = 'urls_complete';
                 } elseif ($run['pause_after_request']) {
                     $next['state'] = 'paused';
                     $next['reason'] = 'single_round';
@@ -90,7 +102,8 @@ final class CacheBacklog {
     private static function remaining(array $run): bool {
         global $wpdb;
         $jobs = CacheSchema::table('outbox');
-        $found = $wpdb->get_var("SELECT 1 FROM $jobs WHERE status IN ('pending','enumerating','processing','retry_wait')" . self::filters($run) . ' LIMIT 1');
+        $urlWork = self::hasUrlWork();
+        $found = $wpdb->get_var("SELECT 1 FROM $jobs j WHERE j.status IN ('pending','enumerating','processing','retry_wait') AND $urlWork" . self::filters($run,'j') . ' LIMIT 1');
         if ($wpdb->last_error) { throw new \RuntimeException('backlog_read'); }
         return $found !== null;
     }
@@ -99,8 +112,9 @@ final class CacheBacklog {
         global $wpdb;
         $jobs = CacheSchema::table('outbox');
         $filter = self::filters($run, 'j');
-        $counts = $wpdb->get_row("SELECT COUNT(CASE WHEN j.status IN ('pending','enumerating','processing') THEN 1 END) AS ready,
-             COUNT(CASE WHEN j.status='retry_wait' THEN 1 END) AS waiting,
+        $urlWork = self::hasUrlWork();
+        $counts = $wpdb->get_row("SELECT COUNT(CASE WHEN j.status IN ('pending','enumerating','processing') AND $urlWork THEN 1 END) AS ready,
+             COUNT(CASE WHEN j.status='retry_wait' AND $urlWork THEN 1 END) AS waiting,
              COUNT(CASE WHEN j.status='needs_attention' THEN 1 END) AS attention,
              COUNT(CASE WHEN j.enumerated=0 AND j.status IN ('pending','enumerating','processing','retry_wait') THEN 1 END) AS unprepared
              FROM $jobs j WHERE 1=1 $filter", ARRAY_A);
@@ -108,11 +122,13 @@ final class CacheBacklog {
         $result = array_map('intval', $counts);
         if ($targets) {
             $table = CacheSchema::table('targets');
-            $count = $wpdb->get_var("SELECT COUNT(DISTINCT t.target_hash) FROM $jobs j JOIN $table t ON j.id=t.outbox_id
-                AND t.status IN ('pending','processing','retry_wait')
-                WHERE j.status IN ('pending','enumerating','processing','retry_wait') $filter");
-            if ($wpdb->last_error) { throw new \RuntimeException('backlog_read'); }
-            $result['prepared_unique'] = (int)$count;
+            $url = self::urlTarget();
+            $prepared = $wpdb->get_row("SELECT COUNT(DISTINCT CASE WHEN $url THEN t.target_hash END) AS prepared_unique,
+                COUNT(DISTINCT CASE WHEN NOT $url THEN t.outbox_id END) AS jobs_with_other_targets
+                FROM $jobs j JOIN $table t ON j.id=t.outbox_id AND t.status IN ('pending','processing','retry_wait')
+                WHERE j.status IN ('pending','enumerating','processing','retry_wait') $filter", ARRAY_A);
+            if (!$prepared || $wpdb->last_error) { throw new \RuntimeException('backlog_read'); }
+            $result += array_map('intval',$prepared);
         }
         return $result;
     }
@@ -175,7 +191,7 @@ final class CacheBacklog {
                 $next = array_replace($next, [
                     'state'=>'running','pace'=>$in['pace'],'reason'=>'','worker_started_at'=>0,'pause_after_request'=>false,'reserved_in_round'=>false,
                 ]);
-                if (!self::remaining($next)) { $next['state']='finished'; }
+                if (!self::remaining($next)) { $next['state']='finished'; $next['reason']='urls_complete'; }
                 if (!self::replace($old,$next)) { return self::conflict(); }
                 if ($action==='start') { delete_transient('sdd_backlog_'.$in['id']); }
                 CachePurge::kick();

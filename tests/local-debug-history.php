@@ -96,7 +96,7 @@ $fixtureJob = static function () use ($wpdb, $queue, $targets, $zone): int {
         'enumerated'=>1,'created_at'=>time(),'updated_at'=>time(),
     ]);
     $job=(int)$wpdb->insert_id;
-    $payload=wp_json_encode(['url'=>home_url('/fixture-backlog/'),'kind'=>'prefix']);
+    $payload=wp_json_encode(['url'=>home_url('/fixture-backlog/')]);
     $wpdb->insert($targets, [
         'outbox_id'=>$job,'target_hash'=>hash('sha256',$payload),'payload_json'=>$payload,
         'status'=>'pending','next_attempt_at'=>0,
@@ -118,11 +118,57 @@ $wpdb->delete($targets,['outbox_id'=>$old]);
 $wpdb->delete($queue,['id'=>$new]);
 $wpdb->delete($queue,['id'=>$old]);
 
+$item = new WC_Product_Simple();
+$item->set_name('Public probe fixture');
+$item->set_status('publish');
+$item->set_regular_price('100');
+$item->save();
+$probeRoute = 'debug/cloudflare-test/'.$item->get_id();
+$beforeProbe = $httpCalls;
+$connectionBeforeProbe = get_option('sdd_cf_connection');
+$preview = debugRequest('GET', $probeRoute);
+debugCheck($preview->get_status()===200 && $httpCalls===$beforeProbe, 'Probe preview resolves the product URL without purging');
+$url = $preview->get_data()['url'];
+debugCheck(debugRequest('POST', $probeRoute, [], ['url'=>'https://elsewhere.example/'])->get_status()===409
+    && $httpCalls===$beforeProbe, 'Probe rejects a changed or arbitrary URL');
+$probe = debugRequest('POST', $probeRoute, [], ['url'=>$url])->get_data();
+$probeLog = debugRequest('GET', 'debug/cloudflare')->get_data()['items'][0];
+debugCheck($probe['ok'] && $probe['http_status']===200 && $probeLog['origin']==='probe' && $probeLog['job_ids']===[]
+    && $httpCalls===$beforeProbe+1 && get_option('sdd_cf_connection')===$connectionBeforeProbe, 'Probe sends one real-shaped request with independent Debug history and leaves credentials intact');
+debugCheck(debugRequest('POST', $probeRoute, [], ['url'=>$url])->get_status()===429 && $httpCalls===$beforeProbe+1, 'Rapid repeats cannot send a second test');
+wp_update_post(['ID'=>$item->get_id(),'post_password'=>'fixture-private']);
+debugCheck(debugRequest('GET', $probeRoute)->get_status()===404, 'Probe rejects password-protected products');
+
+$purgeAllRoute = 'debug/cloudflare-purge-all';
+$beforeAll = $httpCalls;
+debugCheck(debugRequest('POST',$purgeAllRoute,[],['hostname'=>'wrong.fixture.test'])->get_status()===400
+    && $httpCalls===$beforeAll, 'Zone-wide purge requires confirmation of the current site');
+delete_option('sdd_cf_probe_after');
+update_option('sdd_debug_schema_version','unavailable',false);
+$reject = debugRequest('POST',$purgeAllRoute,[],['hostname'=>'fixture.test']);
+debugCheck($reject->get_status()===503 && $httpCalls===$beforeAll, 'Zone-wide purge does not send without a history entry');
+update_option('sdd_debug_schema_version','2',false);
+delete_option('sdd_cf_probe_after');
+$payload = null;
+add_filter('pre_http_request', static function ($pre,$args,$url) use (&$payload) {
+    if (str_starts_with($url,'https://api.cloudflare.com/')) { $payload=json_decode($args['body'],true); }
+    return $pre;
+}, 9, 3);
+$all = debugRequest('POST',$purgeAllRoute,[],['hostname'=>'fixture.test'])->get_data();
+$logAll = debugRequest('GET','debug/cloudflare')->get_data()['items'][0];
+debugCheck($all['ok'] && $all['http_status']===200 && $payload===['purge_everything'=>true] && $httpCalls===$beforeAll+1
+    && $logAll['origin']==='purge_all' && $logAll['target_kind']==='everything' && $logAll['outcome']==='accepted',
+    'Zone-wide purge sends one Cloudflare request and records the result');
+debugCheck(debugRequest('POST',$purgeAllRoute,[],['hostname'=>'fixture.test'])->get_status()===429
+    && $httpCalls===$beforeAll+1, 'Zone-wide purge cannot bypass the cooldown');
+
 $manager = get_user_by('login', 'fixturemanager')->ID ?? wp_insert_user(['user_login' => 'fixturemanager', 'user_pass' => wp_generate_password(), 'role' => 'shop_manager']);
 debugUser((int)$manager);
 debugCheck(debugRequest('GET', 'debug/rest')->get_status() === 200 && debugRequest('GET', 'debug/cloudflare')->get_status() === 403
     && debugRequest('POST', 'debug/rest', [], ['enabled' => false])->get_status() === 403
-    && debugRequest('GET', 'cache-backlog')->get_status() === 403, 'shop manager can read REST history only');
+    && debugRequest('GET', 'cache-backlog')->get_status() === 403
+    && debugRequest('GET', $probeRoute)->get_status() === 403
+    && debugRequest('POST',$purgeAllRoute,[],['hostname'=>'fixture.test'])->get_status()===403, 'shop manager can read REST history only');
 $customer = get_user_by('login', 'fixturecustomer')->ID ?? wp_insert_user(['user_login' => 'fixturecustomer', 'user_pass' => wp_generate_password(), 'role' => 'customer']);
 debugUser((int)$customer);
 debugCheck(debugRequest('GET', 'debug/rest')->get_status() === 403 && debugRequest('GET', 'debug/cloudflare')->get_status() === 403, 'customer cannot read either history');
