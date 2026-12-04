@@ -50,7 +50,65 @@ function CacheUpdateStatus({id,detail=false,compact=false,onJob}){
  const tone=['needs_attention','retry_wait','unavailable'].includes(update.state)?'attention':'pending';
  return h('small',{className:'sdd-cache-status '+tone,role:'status','data-cache-state':update.state},message,detail&&update.updated_at&&h('span',null,' · '+displayDate(update.updated_at)),onJob&&update.job_id&&h('button',{type:'button',onClick:()=>onJob(update.job_id)},'ดูงานนี้ในคิว'));
 }
-function CacheQueueSummary({data}){
+function utcLogTime(seconds){
+ const date=new Date(Number(seconds)*1000);
+ return Number.isFinite(date.getTime())&&Number(seconds)>0?date.toISOString():'';
+}
+function workerTextLog(queue){
+ const progress=queue.worker_progress;
+ if(!progress)return '';
+ const lines=[];
+ if(progress.started_at)lines.push(utcLogTime(progress.started_at)+' INFO round_start');
+ if(progress.select_started_at){
+  lines.push(utcLogTime(progress.select_started_at)+' INFO queue_read_start prepared='+progress.prepared);
+  if(progress.selected!=null)lines.push('  INFO queue_read_done selected='+progress.selected+' duration_ms='+progress.select_ms);
+  if(progress.database_error)lines.push('  ERROR queue_read_failed category='+progress.database_error+' duration_ms='+progress.select_ms);
+ }
+ if(progress.claim_started_at){
+  lines.push(utcLogTime(progress.claim_started_at)+' INFO target_claim_start');
+  if(progress.claim_ms!=null)lines.push('  INFO target_claim_done claimed='+progress.claimed+' duration_ms='+progress.claim_ms);
+ }
+ lines.push([utcLogTime(progress.updated_at),progress.state==='failed'?'ERROR':'INFO','last_checkpoint',
+  'stage='+progress.stage,'state='+progress.state,'elapsed_ms='+progress.elapsed_ms,
+  'prepared='+progress.prepared,'claimed='+progress.claimed,'acknowledged='+progress.acknowledged,
+  progress.job_id>0?'job_id='+progress.job_id:'',progress.reason?'reason='+progress.reason:''].filter(Boolean).join(' '));
+ return lines.join('\n');
+}
+function apiTextLog(rows,cloudflare){
+ return rows.map(row=>[
+  utcLogTime(row.occurred),row.method,row.route,
+  Number(row.status)>0?'http='+row.status:'http=-',
+  row.outcome!=='started'?'duration_ms='+row.duration_ms:'',
+  ...(cloudflare?['result='+row.outcome,'source='+row.origin,'kind='+row.target_kind,'targets='+row.target_count,
+   row.job_ids.length?'job_ids='+row.job_ids.join(','):'']:[])
+ ].filter(Boolean).join(' ')).join('\n');
+}
+function DebugTextLog({value,label,inline=false}){
+ const [status,setStatus]=useState('');
+ const textRef=useRef(null);
+ useEffect(()=>setStatus(''),[value]);
+ if(!value)return null;
+ async function copy(){
+  try{
+   await navigator.clipboard.writeText(value);
+   setStatus('คัดลอกแล้ว');
+  }catch{
+   const range=document.createRange();
+   range.selectNodeContents(textRef.current);
+   const selection=window.getSelection();
+   if(selection){
+    selection.removeAllRanges();selection.addRange(range);
+    setStatus('เลือกข้อความแล้ว กด Ctrl+C หรือ ⌘C เพื่อคัดลอก');
+   }else setStatus('เลือกข้อความในช่อง log เพื่อคัดลอก');
+  }
+ }
+ const tools=h('div',{className:'sdd-debug-text-tools'},
+  h('button',{type:'button',onClick:copy},'คัดลอก log'),h('span',{role:'status'},status));
+ const body=h('pre',{tabIndex:0,'aria-label':label,ref:textRef},h('code',null,value));
+ return inline?h('div',{className:'sdd-debug-text-log sdd-debug-text-inline'},tools,body)
+  :h('details',{className:'sdd-debug-text-log'},h('summary',null,'ดู Text log'),tools,body);
+}
+function CacheQueueSummary({data,showTextLog=false}){
  if(!data||(data.state==='disabled'&&!data.counts?.total))return null;
  const attention=Number(data.attention)||0;
  const waiting=Math.max(0,(Number(data.pending)||0)-attention);
@@ -85,7 +143,8 @@ function CacheQueueSummary({data}){
    data.worker_progress.database_error&&h('p',null,'ผลอ่านฐานข้อมูล · '+({timeout:'คำสั่งหมดเวลา',lock_wait:'รอการปลดล็อกนานเกินกำหนด',deadlock:'คำสั่งรอล็อกกัน',connection_lost:'การเชื่อมต่อหลุด',connection_limit:'การเชื่อมต่อเต็ม',permission:'สิทธิ์ไม่เพียงพอ',schema:'โครงสร้างตารางไม่พร้อม',unknown:'อ่านไม่สำเร็จ ยังระบุสาเหตุไม่ได้'})[data.worker_progress.database_error]),
    data.worker_progress.job_id>0&&h('p',null,'งาน #'+data.worker_progress.job_id),
    h('p',null,'บันทึกล่าสุด '+displayDate(new Date(data.worker_progress.updated_at*1000).toISOString())),
-   h('p',null,'เป็นจุดตรวจล่าสุดที่ระบบบันทึกไว้ ไม่ยืนยันว่าตัวประมวลผลยังทำงานอยู่')));
+   h('p',null,'เป็นจุดตรวจล่าสุดที่ระบบบันทึกไว้ ไม่ยืนยันว่าตัวประมวลผลยังทำงานอยู่')),
+  showTextLog&&h(DebugTextLog,{value:workerTextLog(data),label:'Text log รอบส่งล่าสุด'}));
 }
 function cacheRemedy(code){
  return ({
@@ -612,7 +671,13 @@ function LogViewer(){
   error&&h('p',{role:'alert',className:'sdd-error'},error),
   h('label',null,'ไฟล์ log ',h('select',{value:selected,onChange:e=>setSelected(e.target.value)},h('option',{value:''},files.length?'เลือกไฟล์':'ไม่พบไฟล์ log'),options)),
   current&&h('div',{className:'sdd-log-download-row'},h('button',{type:'button',className:'sdd-secondary',disabled:busy||!data.items.length,onClick:()=>downloadLogCsv(data)},'ดาวน์โหลด CSV'),h('span',null,data.truncated?'ดาวน์โหลดเฉพาะรายการที่แสดง':'ดาวน์โหลดเหตุการณ์ที่ผ่านการกรองทั้งหมดในไฟล์นี้')),
-  entries);
+  entries,
+  current&&h(DebugTextLog,{
+   value:current.items.map(item=>[item.occurred_at,item.level,item.event,
+    item.request_id?'request_id='+item.request_id:'',item.stage?'stage='+item.stage:'',
+    item.database_error?'database_error='+item.database_error:''].filter(Boolean).join(' ')).join('\n'),
+   label:'Text log '+current.id,
+  }));
 }
 const promoLabels={pending:'รอเริ่ม',active:'กำลังใช้',needs_review:'ต้องตรวจสอบ',restored:'คืนราคาแล้ว',cancelled:'ปิดรายการแล้ว',missed:'เลยเวลาเริ่ม'};
 function HealthPanel({data,error,busy,onRefresh,stopped}){
@@ -2049,13 +2114,14 @@ function DebugHealth(){
  return h(wp.element.Fragment,null,
   data?.runtime&&h('p',null,'WordPress '+data.runtime.wordpress+' · WooCommerce '+(data.runtime.woocommerce||'—')+' · PHP '+data.runtime.php+' · '+data.runtime.timezone),
   h(HealthPanel,{data,error,busy,onRefresh:()=>setRefresh(n=>n+1)}),
-  data?.cache_queue&&h('section',{className:'sdd-health'},h('h3',null,'คิวอัปเดตราคาหน้าร้าน'),data.cache_queue.state==='disabled'&&!data.cache_queue.counts?.total?h('p',null,'ยังไม่เปิดใช้งานคิว'):h(CacheQueueSummary,{data:data.cache_queue})));
+  data?.cache_queue&&h('section',{className:'sdd-health'},h('h3',null,'คิวอัปเดตราคาหน้าร้าน'),data.cache_queue.state==='disabled'&&!data.cache_queue.counts?.total?h('p',null,'ยังไม่เปิดใช้งานคิว'):h(CacheQueueSummary,{data:data.cache_queue,showTextLog:true})));
 }
 function DebugApiHistory({kind}){
  const cloudflare=kind==='cloudflare',title=cloudflare?'Cloudflare Purge':'API ของ SoundDD';
  const [data,setData]=useState(null),[busy,setBusy]=useState(true),[saving,setSaving]=useState(false);
  const [error,setError]=useState(''),[page,setPage]=useState(1),[route,setRoute]=useState('');
  const [status,setStatus]=useState(''),[refresh,setRefresh]=useState(0);
+ const [view,setView]=useState('text');
  const endpoint='debug/'+kind;
  useEffect(()=>{
   let active=true;
@@ -2083,8 +2149,12 @@ function DebugApiHistory({kind}){
   return url.href;
  }
  return h('section',{className:'sdd-health sdd-debug-history','aria-label':title},
-  h('div',{className:'sdd-inspection-heading'},h('h2',null,title),
-   h('button',{type:'button',disabled,onClick:()=>setRefresh(n=>n+1)},'รีเฟรช')),
+  h('div',{className:'sdd-inspection-heading sdd-debug-history-heading'},h('h2',null,title),
+   h('div',{className:'sdd-debug-history-tools'},
+    h('div',{className:'sdd-debug-history-view',role:'group','aria-label':'มุมมอง '+title},
+     h('button',{type:'button','aria-pressed':view==='text',onClick:()=>setView('text')},'Text log'),
+     h('button',{type:'button','aria-pressed':view==='table',onClick:()=>setView('table')},'ตาราง')),
+    h('button',{type:'button',disabled,onClick:()=>setRefresh(n=>n+1)},'รีเฟรช'))),
   h('p',null,cloudflare?'แสดงคำขอที่ WordPress เรียกเพื่อส่งไปยัง Cloudflare ผลตอบรับและราคาที่ผู้ซื้อเห็นตรวจแยกกันได้':'แสดงคำขอที่ WordPress จับคู่กับเส้น API ของ SoundDD ได้',' · เก็บย้อนหลัง 7 วัน'),
   !cloudflare&&data&&h('p',{role:'status'},data.enabled?'กำลังบันทึกคำขอ REST':'ปิดการบันทึกคำขอ REST อยู่',
    cfg.canManageCache&&h('button',{type:'button',disabled,onClick:toggle},data.enabled?'พักการบันทึก':'เปิดการบันทึก')),
@@ -2096,7 +2166,9 @@ function DebugApiHistory({kind}){
     cloudflare&&h('option',{value:'unconfirmed'},'ไม่มีผล HTTP')))),
   error&&h('p',{role:'alert',className:'sdd-error'},error),
   busy&&h('p',{role:'status'},'กำลังโหลดประวัติ…'),
-  !busy&&data&&(data.items.length?h('div',{className:'sdd-tablewrap',tabIndex:0,'aria-label':title},
+  !busy&&data&&(data.items.length?(view==='text'
+   ?h(DebugTextLog,{value:apiTextLog(data.items,cloudflare),label:'Text log '+title+' หน้านี้',inline:true})
+   :h('div',{className:'sdd-tablewrap',tabIndex:0,'aria-label':title},
    h('table',null,h('thead',null,h('tr',null,headings.map(label=>h('th',{key:label,scope:'col'},label)))),
     h('tbody',null,data.items.map(row=>h('tr',{key:row.id},
      h('td',null,displayDate(Number(row.occurred))),h('td',null,h('code',null,row.method+' '+row.route)),
@@ -2104,7 +2176,7 @@ function DebugApiHistory({kind}){
      cloudflare&&h('td',null,({started:'เริ่มเรียก API · ยังไม่มีผลที่บันทึก',accepted:'Cloudflare ตอบรับ',rejected:'Cloudflare ไม่ตอบรับ',unconfirmed:'พยายามส่งแล้ว · ยังยืนยันผลไม่ได้'})[row.outcome]),
      cloudflare&&h('td',null,row.origin==='connection'?'ตรวจการเชื่อมต่อ':'คิวอัปเดตราคาหน้าร้าน',
       h('small',null,row.target_kind==='prefixes'?'Prefix':'URL',' · ',row.target_count,' เป้าหมาย'),
-      row.job_ids.length>0&&h('div',{className:'sdd-debug-job-links'},row.job_ids.map(id=>h('a',{key:id,href:cacheSettingsLink(id)},'งาน #'+id)))))))))
+      row.job_ids.length>0&&h('div',{className:'sdd-debug-job-links'},row.job_ids.map(id=>h('a',{key:id,href:cacheSettingsLink(id)},'งาน #'+id))))))))))
    :cloudflare&&!status&&page===1?h('div',null,
     h('p',null,({disabled:'ระบบอัปเดตราคาหน้าร้านยังปิดอยู่',dry_run:'อยู่ในโหมดทดลอง คิวจะจำลองการส่ง',paused:'กำลังพักส่งคำขอ',paused_error:'พักส่งคำขอ กรุณาตรวจการเชื่อมต่อ Cloudflare',unavailable:'ระบบส่งคำขอเบื้องหลังไม่พร้อม',stalled:'งานส่งคำขอเบื้องหลังล่าช้า'})[data.queue_state]
      ||(data.queue_pending>0?'มีงานในคิว '+data.queue_pending+' รายการ และยังไม่มีประวัติการเรียก Purge':'ยังไม่มีประวัติการเรียก Purge')),

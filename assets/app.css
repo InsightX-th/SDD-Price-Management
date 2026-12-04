@@ -1675,3 +1675,46 @@ body.toplevel_page_sdd-stock-price #wpbody-content{padding:0}
 .sdd-debug-history td code { white-space: normal; overflow-wrap: anywhere; }
 .sdd-debug-history [role=status] button { margin-inline-start: 10px; }
 .sdd-debug-job-links { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+
+.sdd-debug-text-log {
+ margin-top: 12px;
+ border: 1px solid #dce5f0;
+ border-radius: 8px;
+ background: #f7faff;
+}
+.sdd-debug-text-log > summary {
+ padding: 12px;
+ font-weight: 600;
+ cursor: pointer;
+}
+.sdd-debug-text-tools {
+ display: flex;
+ align-items: center;
+ flex-wrap: wrap;
+ gap: 10px;
+ padding: 0 12px 10px;
+}
+.sdd-debug-text-log pre {
+ margin: 0;
+ padding: 14px;
+ max-height: 300px;
+ overflow: auto;
+ background: #142238;
+ color: #edf4fd;
+ border-radius: 0 0 7px 7px;
+ font: 13px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace;
+ font-variant-numeric: tabular-nums;
+}
+.sdd-debug-text-log pre code { padding: 0; background: transparent; color: inherit; font: inherit; }
+
+.sdd-debug-history-heading,
+.sdd-debug-history-tools { flex-wrap: wrap; }
+.sdd-debug-history-tools,
+.sdd-debug-history-view { display: flex; align-items: center; gap: 6px; }
+.sdd-debug-history-tools { gap: 10px; }
+.sdd-debug-history-view button[aria-pressed="true"] {
+ border-color: #a8c7f2;
+ background: #e8f1ff;
+ color: #174b89;
+}
+.sdd-debug-text-inline .sdd-debug-text-tools { padding-top: 10px; }
