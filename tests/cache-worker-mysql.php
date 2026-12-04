@@ -12,6 +12,9 @@ namespace {
     final class WorkerDatabase {
         public mysqli $dbh;public string $prefix='wp_', $last_error='';public int $insert_id=0;
         public array $queries=[];public mixed $beforeQuery=null;public ?string $failSql=null,$advanceSql=null;
+        public string $failureMessage='injected';
+        private bool $suppress=false;
+        public function suppress_errors(bool $value=true): bool {$previous=$this->suppress;$this->suppress=$value;return $previous;}
         public function __construct(string $socket){$this->dbh=new mysqli('localhost','root','','',0,$socket);$this->dbh->query('CREATE DATABASE IF NOT EXISTS '.DB_NAME);$this->dbh->select_db(DB_NAME);$this->dbh->set_charset('utf8mb4');}
         public function get_charset_collate(): string {return 'DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci';}
         public function prepare(string $sql,mixed ...$args): string {
@@ -21,7 +24,7 @@ namespace {
         private function execute(string $sql): mysqli_result|bool {
             $this->queries[]=$sql;$this->last_error='';
             if($this->beforeQuery){($this->beforeQuery)($sql);}
-            if($this->failSql!==null&&str_contains($sql,$this->failSql)){$this->last_error='injected';$this->failSql=null;return false;}
+            if($this->failSql!==null&&str_contains($sql,$this->failSql)){$this->last_error=$this->failureMessage;$this->failSql=null;return false;}
             if($this->advanceSql!==null&&str_contains($sql,$this->advanceSql)){$GLOBALS['clockOffset']=11;$this->advanceSql=null;}
             try{return $this->dbh->query($sql);}catch(mysqli_sql_exception $e){$this->last_error=$e->getMessage();return false;}
         }
@@ -71,7 +74,7 @@ namespace {
     foreach(\SDD\CacheSchema::definitions() as $sql){if($wpdb->query($sql)===false){throw new RuntimeException($wpdb->last_error);}}
     $checks=0;$check=static function(bool $ok,string $label) use (&$checks): void {if(!$ok){throw new RuntimeException($label);}$checks++;};
     $reset=static function() use ($wpdb,$j,$t,&$options,&$calls,&$scheduled,&$clockOffset,&$response): void {
-        $wpdb->query("TRUNCATE $t");$wpdb->query("TRUNCATE $j");$wpdb->queries=[];$wpdb->beforeQuery=null;$wpdb->failSql=null;$wpdb->advanceSql=null;
+        $wpdb->query("TRUNCATE $t");$wpdb->query("TRUNCATE $j");$wpdb->queries=[];$wpdb->beforeQuery=null;$wpdb->failSql=null;$wpdb->advanceSql=null;$wpdb->failureMessage='injected';
         $options=['sdd_cache_schema_version'=>'1','sdd_cache_settings'=>['capture_enabled'=>true,'dispatch_enabled'=>true,'dry_run'=>false]];
         $calls=[];$scheduled=[];$clockOffset=0;$response=['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0];
     };
@@ -120,9 +123,30 @@ namespace {
         $check(!$options['sdd_cache_settings']['dispatch_enabled']&&$job($id)['status']==='needs_attention','Credential rejection pauses dispatch and requires attention');
         \SDD\CachePurge::dispatch();$check(count($calls)===1,'A credential failure never automatically sends the remaining targets');
 
+        $reset();$id=$make(1,true);
+        $wpdb->query("UPDATE $t SET next_attempt_at=".(time()+120));
+        \SDD\CachePurge::dispatch();$progress=\SDD\CachePurge::summary()['worker_progress'];
+        $check($progress['state']==='completed'&&$progress['reason']==='no_due_targets'&&$progress['selected']===0&&isset($progress['select_ms'])&&!$calls,'No due targets complete with an explicit reason');
+        $check($job($id)['status']==='processing','Future target stays queued');
+
+        $reset();$id=$make(1,true);
+        $wpdb->failSql='SELECT t.*,j.mode,j.snapshot_json';$wpdb->failureMessage='Lock wait timeout exceeded: fixture-raw-sql';
+        $wpdb->beforeQuery=static function(string $sql) use ($check): void {
+            if (!str_starts_with($sql,'SELECT t.*,j.mode,j.snapshot_json')) { return; }
+            $start=$GLOBALS['options']['sdd_cache_worker_progress'];
+            $check($start['stage']==='select'&&isset($start['select_started_at'])&&!isset($start['selected']), 'Read start is visible while the database query executes');
+        };
+        \SDD\CachePurge::dispatch();$progress=\SDD\CachePurge::summary()['worker_progress'];
+        $check($progress['stage']==='select'&&$progress['state']==='failed'&&$progress['database_error']==='lock_wait'&&isset($progress['select_ms'])&&!$calls,'Failed read records only its safe category and sends nothing');
+        $check(!str_contains(wp_json_encode([$options['sdd_cache_worker_progress'],$progress,$logs]),'fixture-raw-sql'),'Raw database message is not stored or shown');
+        $check($job($id)['status']==='processing'&&(int)$wpdb->get_var("SELECT attempts FROM $t LIMIT 1")===0,'Failed read preserves the existing job and its retry count');
+        $wpdb->beforeQuery=null;\SDD\CachePurge::recover();\SDD\CachePurge::dispatch();
+        $progress=\SDD\CachePurge::summary()['worker_progress'];
+        $check($job($id)['status']==='accepted'&&count($calls)===1&&$progress['selected']===1&&isset($progress['claim_started_at'],$progress['claim_ms']),'Next round recovers the same job and records claim timing');
+
         $reset();$id=$make(1,true);$wpdb->advanceSql='SELECT t.*,j.mode,j.snapshot_json';\SDD\CachePurge::dispatch();
         $check(!$calls&&$options['sdd_cache_worker_progress']['state']==='yielded','Budget exhaustion yields before claiming or sending HTTP');
-        $check((int)$wpdb->get_var("SELECT attempts FROM $t LIMIT 1")===0,'A yielded read does not consume a retry');
+        $check((int)$wpdb->get_var("SELECT attempts FROM $t LIMIT 1")===0&&$options['sdd_cache_worker_progress']['stage']==='select_done','A yielded read reports completion of the read without consuming a retry');
 
         $reset();$id=$make(1,true);$wpdb->advanceSql="UPDATE $t SET status='processing'";\SDD\CachePurge::dispatch();
         $check(!$calls&&$options['sdd_cache_worker_progress']['state']==='yielded','Budget exhaustion after claiming still avoids HTTP');

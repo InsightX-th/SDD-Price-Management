@@ -20,11 +20,32 @@ final class CachePurge {
     }
     private static function workerProgress(): ?array {
         $value=get_option('sdd_cache_worker_progress');
-        if(!is_array($value)||!in_array($value['stage']??null,['start','enumerate','select','claim','http','acknowledge','settle','finish'],true)
+        if(!is_array($value)||!in_array($value['stage']??null,['start','enumerate','select','select_done','claim','http','acknowledge','settle','finish'],true)
             ||!in_array($value['state']??null,['running','completed','yielded','failed'],true)){return null;}
         $result=['stage'=>$value['stage'],'state'=>$value['state']];
         foreach(['started_at','updated_at','elapsed_ms','job_id','prepared','claimed','acknowledged'] as $key){$result[$key]=max(0,(int)($value[$key]??0));}
+        foreach (['select_started_at','select_ms','selected','claim_started_at','claim_ms'] as $key) {
+            if (isset($value[$key])) { $result[$key] = max(0, (int)$value[$key]); }
+        }
+        if (in_array($value['reason'] ?? null, ['no_due_targets','no_valid_targets','no_owned_targets','round_budget'], true)) {
+            $result['reason'] = $value['reason'];
+        }
+        if (in_array($value['database_error'] ?? null, ['timeout','lock_wait','deadlock','connection_lost','connection_limit','permission','schema','unknown'], true)) {
+            $result['database_error'] = $value['database_error'];
+        }
         return $result;
+    }
+    private static function databaseErrorCategory(string $message): string {
+        return match (true) {
+            preg_match('/lock wait|lock timeout/i', $message) === 1 => 'lock_wait',
+            preg_match('/deadlock/i', $message) === 1 => 'deadlock',
+            preg_match('/gone away|lost connection|connection (?:refused|reset|closed)/i', $message) === 1 => 'connection_lost',
+            preg_match('/too many connections|max_user_connections/i', $message) === 1 => 'connection_limit',
+            preg_match('/access denied|command denied/i', $message) === 1 => 'permission',
+            preg_match('/unknown column|table .*doesn.t exist/i', $message) === 1 => 'schema',
+            preg_match('/timed? out|timeout|maximum statement execution time/i', $message) === 1 => 'timeout',
+            default => 'unknown',
+        };
     }
     public static function settings(): array {
         return array_replace(['capture_enabled'=>false,'dispatch_enabled'=>false,'dry_run'=>true,'inventory_ack'=>false,'per_page'=>12,'devices'=>[],'extra_urls'=>[],'purge_page_urls'=>false], (array)get_option('sdd_cache_settings', []));
@@ -204,10 +225,29 @@ final class CachePurge {
             // Persist one small inventory slice; existing cursors and targets are retained.
             self::enumerate($settings);
             if(microtime(true)+self::HTTP_RESERVE_SECONDS>=$deadline){self::progress('enumerate',['state'=>'yielded']);return;}
-            self::progress('select',['job_id'=>0]);
+            self::progress('select', ['job_id'=>0, 'select_started_at'=>time()]);
             $j=CacheSchema::table('outbox');$t=CacheSchema::table('targets');$now=time();$token=wp_generate_uuid4();
-            $rows=$wpdb->get_results($wpdb->prepare("SELECT t.*,j.mode,j.snapshot_json FROM $t t JOIN $j j ON j.id=t.outbox_id WHERE j.enumerated=1 AND j.status IN ('processing','retry_wait') AND t.status IN ('pending','retry_wait','processing') AND t.next_attempt_at<=%d AND t.lease_until<=%d ORDER BY t.id LIMIT %d",$now,$now,self::DISPATCH_LIMIT),ARRAY_A);
-            if ($wpdb->last_error) { throw new \RuntimeException('queue_read'); }
+            $selectStarted = microtime(true);
+            $suppress = $wpdb->suppress_errors();
+            try {
+                $rows=$wpdb->get_results($wpdb->prepare("SELECT t.*,j.mode,j.snapshot_json FROM $t t JOIN $j j ON j.id=t.outbox_id WHERE j.enumerated=1 AND j.status IN ('processing','retry_wait') AND t.status IN ('pending','retry_wait','processing') AND t.next_attempt_at<=%d AND t.lease_until<=%d ORDER BY t.id LIMIT %d",$now,$now,self::DISPATCH_LIMIT),ARRAY_A);
+                if ($wpdb->last_error || !is_array($rows)) { throw new \RuntimeException($wpdb->last_error); }
+            } catch (\Throwable $error) {
+                self::progress('select', [
+                    'state'=>'failed',
+                    'select_ms'=>(int)round((microtime(true)-$selectStarted)*1000),
+                    'database_error'=>self::databaseErrorCategory($error->getMessage()),
+                ]);
+                self::log('worker_failure');
+                return;
+            } finally {
+                $wpdb->suppress_errors($suppress);
+            }
+            self::progress('select_done', [
+                'select_ms'=>(int)round((microtime(true)-$selectStarted)*1000),
+                'selected'=>count($rows),
+            ]);
+            if (!$rows) { self::progress('finish', ['state'=>'completed', 'reason'=>'no_due_targets']); return; }
             $claimed=[];$files=[];$invalidJobs=[];$payloadKind=null;
             foreach ($rows as $row) {
                 $jobId = (int)$row['outbox_id'];
@@ -230,22 +270,24 @@ final class CachePurge {
                 if (!$settings['dry_run'] && $kind !== $payloadKind) { continue; }
                 $claimed[]=$row;$files[$row['target_hash']]=$file;
             }
-            if (!$claimed) { return; }
+            if (!$claimed) { self::progress('finish', ['state'=>'completed', 'reason'=>'no_valid_targets']); return; }
             // No target is claimed until enough time remains for the bounded HTTP call.
-            if(microtime(true)+self::HTTP_RESERVE_SECONDS>=$deadline){self::progress('select',['state'=>'yielded']);return;}
-            self::progress('claim');
+            if(microtime(true)+self::HTTP_RESERVE_SECONDS>=$deadline){self::progress('select_done',['state'=>'yielded','reason'=>'round_budget']);return;}
+            self::progress('claim', ['claim_started_at'=>time()]);
+            $claimStarted = microtime(true);
             $ids=implode(',',array_map(static fn($row)=>(int)$row['id'],$claimed));
             if($wpdb->query($wpdb->prepare("UPDATE $t SET status='processing',lease_token=%s,lease_until=%d,attempts=attempts+1 WHERE id IN ($ids) AND lease_until<=%d AND status IN ('pending','retry_wait','processing')",$token,$now+60,$now))===false){throw new \RuntimeException('claim_failed');}
             $owned=$wpdb->get_col($wpdb->prepare("SELECT id FROM $t WHERE id IN ($ids) AND lease_token=%s AND status='processing'",$token));
             if($wpdb->last_error){throw new \RuntimeException('claim_read');}
             $owned=array_map('intval',$owned);$claimed=array_values(array_filter($claimed,static fn($row)=>in_array((int)$row['id'],$owned,true)));
-            if(!$claimed){return;}
+            $claimMs = (int)round((microtime(true)-$claimStarted)*1000);
+            if (!$claimed) { self::progress('finish', ['state'=>'completed', 'reason'=>'no_owned_targets', 'claim_ms'=>$claimMs]); return; }
             $files=[];foreach($claimed as $row){$files[$row['target_hash']]=json_decode($row['payload_json'],true);}
-            self::progress('claim',['claimed'=>count($claimed)]);
+            self::progress('claim',['claimed'=>count($claimed), 'claim_ms'=>$claimMs]);
             if(microtime(true)+self::HTTP_RESERVE_SECONDS>=$deadline){
                 // No HTTP has been sent. Return these leases without consuming an attempt.
                 if($wpdb->query($wpdb->prepare("UPDATE $t SET status='pending',lease_token='',lease_until=0,attempts=GREATEST(0,attempts-1) WHERE id IN ($ids) AND lease_token=%s AND status='processing'",$token))===false){throw new \RuntimeException('claim_release');}
-                self::progress('claim',['state'=>'yielded']);return;
+                self::progress('claim',['state'=>'yielded','reason'=>'round_budget']);return;
             }
             self::progress('http');
             if (!$settings['dry_run'] && !self::liveVerified()) { $result=['ok'=>false,'permanent'=>true,'code'=>'live_not_verified','retry_after'=>0]; }
