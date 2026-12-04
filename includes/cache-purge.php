@@ -249,7 +249,7 @@ final class CachePurge {
             }
             self::progress('http');
             if (!$settings['dry_run'] && !self::liveVerified()) { $result=['ok'=>false,'permanent'=>true,'code'=>'live_not_verified','retry_after'=>0]; }
-            else { $result=$settings['dry_run']?['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0]:CloudflareClient::purge(array_values($files), $zone); }
+            else { $result=$settings['dry_run']?['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0]:CloudflareClient::purge(array_values($files), $zone, array_column($claimed, 'outbox_id')); }
             $now=time(); // Retry-After starts when the response arrives, not before enumeration/HTTP.
             if (!$result['ok']) { self::log($result['code']); }
             $delay=max((int)$result['retry_after'],5);

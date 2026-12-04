@@ -2044,9 +2044,70 @@ function DebugHealth(){
   h(HealthPanel,{data,error,busy,onRefresh:()=>setRefresh(n=>n+1)}),
   data?.cache_queue&&h('section',{className:'sdd-health'},h('h3',null,'คิวอัปเดตราคาหน้าร้าน'),data.cache_queue.state==='disabled'&&!data.cache_queue.counts?.total?h('p',null,'ยังไม่เปิดใช้งานคิว'):h(CacheQueueSummary,{data:data.cache_queue})));
 }
+function DebugApiHistory({kind}){
+ const cloudflare=kind==='cloudflare',title=cloudflare?'Cloudflare Purge':'API ของ SoundDD';
+ const [data,setData]=useState(null),[busy,setBusy]=useState(true),[saving,setSaving]=useState(false);
+ const [error,setError]=useState(''),[page,setPage]=useState(1),[route,setRoute]=useState('');
+ const [status,setStatus]=useState(''),[refresh,setRefresh]=useState(0);
+ const endpoint='debug/'+kind;
+ useEffect(()=>{
+  let active=true;
+  setBusy(true);setError('');
+  api(endpoint+'?'+new URLSearchParams({page:String(page),route,status}))
+   .then(result=>{if(active)setData(result);})
+   .catch(err=>{if(active){setData(null);setError(err.message);}})
+   .finally(()=>{if(active)setBusy(false);});
+  return ()=>{active=false;};
+ },[kind,page,route,status,refresh]);
+ async function toggle(){
+  setSaving(true);setError('');
+  try{
+   const result=await api(endpoint,{enabled:!data.enabled});
+   setData(current=>({...current,enabled:result.enabled}));
+  }catch(err){setError(err.message);}
+  finally{setSaving(false);}
+ }
+ const disabled=busy||saving;
+ const headings=['เวลา','คำขอ','HTTP','ระยะเวลา',...(cloudflare?['ผลการส่ง','ที่มาและเป้าหมาย']:[])];
+ function jobLink(id){
+  const url=new URL(cfg.workspaceUrl);
+  url.searchParams.set('view','setup');
+  url.searchParams.set('debug_job',id);
+  return h('a',{key:id,href:url.href},'งาน #'+id);
+ }
+ return h('section',{className:'sdd-health sdd-debug-history','aria-label':title},
+  h('div',{className:'sdd-inspection-heading'},h('h2',null,title),
+   h('button',{type:'button',disabled,onClick:()=>setRefresh(n=>n+1)},'รีเฟรช')),
+  h('p',null,cloudflare?'แสดงคำขอที่ WordPress เรียกเพื่อส่งไปยัง Cloudflare ผลตอบรับและราคาที่ผู้ซื้อเห็นตรวจแยกกันได้':'แสดงคำขอที่ WordPress จับคู่กับเส้น API ของ SoundDD ได้',' · เก็บย้อนหลัง 7 วัน'),
+  !cloudflare&&data&&h('p',{role:'status'},data.enabled?'กำลังบันทึกคำขอ REST':'ปิดการบันทึกคำขอ REST อยู่',
+   cfg.canManageCache&&h('button',{type:'button',disabled,onClick:toggle},data.enabled?'พักการบันทึก':'เปิดการบันทึก')),
+  h('div',{className:'sdd-audit-tools'},
+   !cloudflare&&h('label',null,'เส้น API',h('select',{value:route,disabled,onChange:e=>{setRoute(e.target.value);setPage(1);}},
+    h('option',{value:''},'ทุกเส้น'),(data?.routes||[]).map(value=>h('option',{key:value,value},value)))),
+   h('label',null,'สถานะ HTTP',h('select',{value:status,disabled,onChange:e=>{setStatus(e.target.value);setPage(1);}},
+    h('option',{value:''},'ทุกสถานะ'),['2xx','3xx','4xx','5xx'].map(value=>h('option',{key:value,value},value)),
+    cloudflare&&h('option',{value:'unconfirmed'},'ไม่มีผล HTTP')))),
+  error&&h('p',{role:'alert',className:'sdd-error'},error),
+  busy&&h('p',{role:'status'},'กำลังโหลดประวัติ…'),
+  !busy&&data&&(data.items.length?h('div',{className:'sdd-tablewrap',tabIndex:0,'aria-label':title},
+   h('table',null,h('thead',null,h('tr',null,headings.map(label=>h('th',{key:label,scope:'col'},label)))),
+    h('tbody',null,data.items.map(row=>h('tr',{key:row.id},
+     h('td',null,displayDate(Number(row.occurred))),h('td',null,h('code',null,row.method+' '+row.route)),
+     h('td',null,Number(row.status)||'—'),h('td',null,Number(row.duration_ms).toLocaleString('th-TH')+' ms'),
+     cloudflare&&h('td',null,({accepted:'Cloudflare ตอบรับ',rejected:'Cloudflare ไม่ตอบรับ',unconfirmed:'พยายามส่งแล้ว · ยังยืนยันผลไม่ได้'})[row.outcome]),
+     cloudflare&&h('td',null,row.origin==='connection'?'ตรวจการเชื่อมต่อ':'คิวอัปเดตราคาหน้าร้าน',
+      h('small',null,row.target_kind==='prefixes'?'Prefix':'URL',' · ',row.target_count,' เป้าหมาย'),
+      row.job_ids.length>0&&h('div',{className:'sdd-debug-job-links'},row.job_ids.map(jobLink))))))))
+   :h('p',null,'ยังไม่มีรายการตรงกับตัวกรอง')),
+  data&&(page>1||data.has_more)&&h('nav',{className:'sdd-pagination','aria-label':'แบ่งหน้า '+title},
+   h('button',{type:'button',disabled:disabled||page<=1,onClick:()=>setPage(n=>n-1)},'ก่อนหน้า'),h('span',null,'หน้า '+page),
+   h('button',{type:'button',disabled:disabled||!data.has_more,onClick:()=>setPage(n=>n+1)},'ถัดไป')));
+}
 function DebugPage(){
  return h('main',{className:'sdd-app sdd-debug'},
   h('h1',null,'Debug'),h('p',null,'SoundDD Stock & Price '+cfg.version),
+  cfg.canManageCache&&h(DebugApiHistory,{key:'cloudflare',kind:'cloudflare'}),
+  h(DebugApiHistory,{key:'rest',kind:'rest'}),
   h(LogViewer),
   cfg.canAudit&&h(AuditPanel,{}),
   cfg.canSettings&&h(DebugHealth),
@@ -2058,7 +2119,10 @@ function App(){
  const [viewOptions,setViewOptions]=useState(workspaceOptions(initial));
  const updateOptions=patch=>setViewOptions(v=>({...v,...patch}));
  const [catalogImport,setCatalogImport]=useState(false);
- const [cacheJob,setCacheJob]=useState(''),[auditOptions,setAuditOptions]=useState(null);
+ const [cacheJob,setCacheJob]=useState(()=>{
+  const job=new URLSearchParams(window.location?.search||'').get('debug_job');
+  return cfg.canManageCache&&initial.view==='setup'&&/^[1-9][0-9]{0,17}$/.test(job||'')?job:'';
+ }),[auditOptions,setAuditOptions]=useState(null);
  const [bulkSelection,setBulkSelection]=useState(new Map()),[bulkAction,setBulkAction]=useState(null);
  const [bulkOpenError,setBulkOpenError]=useState('');
  async function openBulk(){

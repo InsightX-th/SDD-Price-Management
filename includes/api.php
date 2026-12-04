@@ -31,6 +31,9 @@ final class API {
     }
     public static function register(): void {
         $routes = [
+            ['/debug/rest', 'GET', static fn($r) => DebugHistory::listing('rest', $r->get_query_params()), 'sdd_view_system_logs'],
+            ['/debug/rest', 'POST', static fn($r) => DebugHistory::setRest($r->get_json_params()), 'manage_options'],
+            ['/debug/cloudflare', 'GET', static fn($r) => DebugHistory::listing('cloudflare', $r->get_query_params()), 'manage_options'],
             ['/cache-connection', 'POST', static fn($r) => CloudflareClient::connect($r->get_json_params()), 'manage_options'],
             ['/cache-settings', 'GET', static fn() => CachePurge::configResponse(), 'manage_options'],
             ['/cache-settings', 'POST', static fn($r) => CachePurge::saveSettings($r->get_json_params()), 'manage_options'],
@@ -104,7 +107,7 @@ final class API {
             ['/products/(?P<id>[1-9][0-9]{0,17})/commands/(?P<operation>[a-f0-9-]{36})/abandon', 'POST', static fn($r) => Writer::abandonInline((int)$r->get_url_params()['id'],$r->get_url_params()['operation'],$r->get_json_params()), 'sdd_edit_products'],
         ];
         foreach ($routes as [$path, $method, $handler, $cap]) {
-            register_rest_route('sdd/v1', $path, ['methods' => $method, 'callback' => $handler, 'permission_callback' => static fn($r) => self::permission($r, $cap)]);
+            register_rest_route('sdd/v1', $path, ['methods' => $method, 'sdd_debug_route' => class_exists(DebugHistory::class) ? DebugHistory::registerRoute($path, $method) : '', 'callback' => $handler, 'permission_callback' => static fn($r) => self::permission($r, $cap)]);
         }
         add_filter('rest_post_dispatch', static function ($response, $server, $request) {
             if (str_starts_with($request->get_route(), '/sdd/v1/')) {
