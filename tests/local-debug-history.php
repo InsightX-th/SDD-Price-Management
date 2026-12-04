@@ -54,11 +54,15 @@ $failed = debugRequest('GET', 'debug/rest', ['status' => '5xx'])->get_data()['it
 debugCheck(count($session['items']) === 25 && $session['has_more'] && array_map('intval', array_column($denied, 'status')) === [400, 403] && (int)$failed[0]['status'] === 503, 'REST logs success, invalid input, permission denial and server errors');
 debugCheck($denied[0]['route'] === '/sdd/v1/products/{id}/field' && !preg_match('/987654321|fixture-query|fixture-body|fixture-response/', wp_json_encode([$first, $second])), 'REST omits request identifiers and raw content');
 
+$emptyCloud = debugRequest('GET', 'debug/cloudflare')->get_data();
+debugCheck($emptyCloud['items'] === [] && isset($emptyCloud['queue_state']), 'empty Cloudflare history exposes queue state');
 $httpCalls = 0;
 $httpStatus = 200;
 add_filter('pre_http_request', static function ($result, $args, $url) use (&$httpCalls, &$httpStatus) {
     if (!str_starts_with($url, 'https://api.cloudflare.com/')) { return new WP_Error('fixture_no_network'); }
     $httpCalls++;
+    $started = DebugHistory::listing('cloudflare', [])['items'][0];
+    debugCheck($started['outcome'] === 'started' && (int)$started['status'] === 0, 'attempt is visible before Cloudflare responds');
     if (!$httpStatus) { return new WP_Error('fixture_network', 'fixture-response'); }
     return ['headers' => $httpStatus === 429 ? ['retry-after' => '60'] : [],
         'response' => ['code' => $httpStatus],
@@ -78,10 +82,10 @@ debugCheck($httpCalls === 5 && count($cloud) === 5 && array_column($cloud, 'outc
 debugCheck($cloud[2]['job_ids'] === ['17','18'] && $cloud[2]['target_kind'] === 'prefixes' && $cloud[4]['origin'] === 'connection', 'Cloudflare history links every affected job and distinguishes connection checks');
 debugCheck(!preg_match('/fixture-private|fixture-response|fixture-prefix|a{32}/', wp_json_encode($cloud)), 'Cloudflare history omits tokens, zone, URLs and body');
 
-$manager = wp_insert_user(['user_login' => 'fixturemanager', 'user_pass' => wp_generate_password(), 'role' => 'shop_manager']);
+$manager = get_user_by('login', 'fixturemanager')->ID ?? wp_insert_user(['user_login' => 'fixturemanager', 'user_pass' => wp_generate_password(), 'role' => 'shop_manager']);
 debugUser((int)$manager);
 debugCheck(debugRequest('GET', 'debug/rest')->get_status() === 200 && debugRequest('GET', 'debug/cloudflare')->get_status() === 403
     && debugRequest('POST', 'debug/rest', [], ['enabled' => false])->get_status() === 403, 'shop manager can read REST history only');
-$customer = wp_insert_user(['user_login' => 'fixturecustomer', 'user_pass' => wp_generate_password(), 'role' => 'customer']);
+$customer = get_user_by('login', 'fixturecustomer')->ID ?? wp_insert_user(['user_login' => 'fixturecustomer', 'user_pass' => wp_generate_password(), 'role' => 'customer']);
 debugUser((int)$customer);
 debugCheck(debugRequest('GET', 'debug/rest')->get_status() === 403 && debugRequest('GET', 'debug/cloudflare')->get_status() === 403, 'customer cannot read either history');

@@ -130,6 +130,12 @@ final class CloudflareClient {
     }
     private static function request(string $zone, string $token, array $payload, string $origin, array $jobIds): array {
         $start = hrtime(true);
+        $historyId = 0;
+        if (class_exists(DebugHistory::class)) {
+            $kind = array_key_first($payload);
+            $historyId = DebugHistory::startCloudflare($origin, $jobIds, $kind, count($payload[$kind]), $start);
+        }
+        $start = hrtime(true);
         $r = wp_remote_post('https://api.cloudflare.com/client/v4/zones/' . $zone . '/purge_cache', [
             'timeout'=>12, 'redirection'=>0, 'sslverify'=>true,
             'headers'=>['Authorization'=>'Bearer ' . $token,'Content-Type'=>'application/json'],
@@ -139,10 +145,7 @@ final class CloudflareClient {
         $http = $networkError ? 0 : (int)wp_remote_retrieve_response_code($r);
         $body = $networkError ? null : json_decode(wp_remote_retrieve_body($r), true);
         $accepted = $http >= 200 && $http < 300 && is_array($body) && ($body['success'] ?? null) === true && empty($body['errors']);
-        if (class_exists(DebugHistory::class)) {
-            $kind = array_key_first($payload);
-            DebugHistory::cloudflare($origin, $jobIds, $kind, count($payload[$kind]), $http, $accepted, $start);
-        }
+        if ($historyId) { DebugHistory::finishCloudflare($historyId, $http, $accepted, $start); }
         if ($networkError) { return ['ok'=>false,'permanent'=>false,'code'=>'network','retry_after'=>0]; }
         if ($accepted) { return ['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0]; }
         $header = (string)wp_remote_retrieve_header($r, 'retry-after');
