@@ -103,9 +103,9 @@ final class DebugHistory {
         $ids = array_values(array_unique(array_filter(array_map('intval', $jobs), static fn(int $id): bool => $id > 0)));
         return self::append('cloudflare', 'POST', '/client/v4/zones/{zone}/purge_cache', 0, $start, [
             'outcome' => 'started',
-            'origin' => in_array($origin, ['connection','backlog'], true) ? $origin : 'queue',
+            'origin' => in_array($origin, ['connection','backlog','probe','purge_all'], true) ? $origin : 'queue',
             'run_id' => $runId && preg_match('/^[a-f0-9-]{36}$/D',$runId) ? $runId : '',
-            'target_kind' => $kind === 'prefixes' ? 'prefixes' : 'files',
+            'target_kind' => match ($kind) {'prefixes'=>'prefixes','purge_everything'=>'everything',default=>'files'},
             'target_count' => $count,
             'job_ids' => implode(',', array_slice($ids, 0, 20)),
         ]);

@@ -113,7 +113,8 @@ final class CachePurge {
             global $wpdb;
             $j=CacheSchema::table('outbox');$t=CacheSchema::table('targets');
             $filter = $scoped ? CacheBacklog::filters($run, 'j') : '';
-            $due=$wpdb->get_var("SELECT MIN(due_at) FROM (SELECT MIN(j.lease_until) AS due_at FROM $j j WHERE j.enumerated=0 AND j.status IN ('pending','enumerating') $filter UNION ALL SELECT MIN(GREATEST(t.next_attempt_at,t.lease_until)) FROM $t t JOIN $j j ON j.id=t.outbox_id WHERE j.enumerated=1 AND j.status IN ('processing','retry_wait') AND t.status IN ('pending','processing','retry_wait') $filter) cache_due");
+            $targetFilter = $scoped ? ' AND '.CacheBacklog::urlTarget() : '';
+            $due=$wpdb->get_var("SELECT MIN(due_at) FROM (SELECT MIN(j.lease_until) AS due_at FROM $j j WHERE j.enumerated=0 AND j.status IN ('pending','enumerating') $filter UNION ALL SELECT MIN(GREATEST(t.next_attempt_at,t.lease_until)) FROM $t t JOIN $j j ON j.id=t.outbox_id WHERE j.enumerated=1 AND j.status IN ('processing','retry_wait') AND t.status IN ('pending','processing','retry_wait') $filter $targetFilter) cache_due");
             if ($wpdb->last_error || ($due===null && !$scoped)) { return; }
             $at=max(time()+5,(int)$due,(int)get_option('sdd_cache_throttle_until',0),$scoped?(int)$run['next_at']:0);
             // A later retry must not delay a newly committed, earlier job. Ignore running actions.
@@ -259,7 +260,7 @@ final class CachePurge {
             self::progress('select', ['job_id'=>0, 'select_started_at'=>time()]);
             $j=CacheSchema::table('outbox');$t=CacheSchema::table('targets');$now=time();$token=wp_generate_uuid4();
             $selectStarted = microtime(true);
-            $filter = $runId ? CacheBacklog::filters($run, 'j') : '';
+            $filter = $runId ? CacheBacklog::filters($run, 'j').' AND '.CacheBacklog::urlTarget() : '';
             $limit = $runId ? CacheBacklog::URL_LIMIT : self::DISPATCH_LIMIT;
             $suppress = $wpdb->suppress_errors();
             try {
@@ -300,10 +301,10 @@ final class CachePurge {
                 }
                 // Files and prefixes are separate Cloudflare requests. A failed request may only affect its own targets.
                 $kind = $file['kind'] ?? 'file';
+                if ($runId && $kind!=='file') { continue; }
                 $payloadKind ??= $kind;
                 if (!$settings['dry_run'] && $kind !== $payloadKind) { continue; }
                 $claimed[]=$row;$files[$row['target_hash']]=$file;
-                if ($runId && $kind==='prefix') { break; }
             }
             if (!$claimed) { self::progress('finish', ['state'=>'completed', 'reason'=>'no_valid_targets']); return; }
             // No target is claimed until enough time remains for the bounded HTTP call.

@@ -128,12 +128,73 @@ final class CloudflareClient {
         }
         return ['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0];
     }
+    public static function probeProduct(int $id, ?string $confirmedUrl = null): array|\WP_Error {
+        if (!current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
+        $product = wc_get_product($id);
+        if ($product && $product->is_type('variation')) { $product = wc_get_product($product->get_parent_id()); }
+        $url = $product ? get_permalink($product->get_id()) : false;
+        if (!$product || get_post_type($product->get_id()) !== 'product' || $product->get_status() !== 'publish'
+            || get_post_field('post_password',$product->get_id(),'raw') !== '' || !is_string($url) || !CacheURLs::allowed($url)
+            || untrailingslashit($url) === untrailingslashit(home_url('/'))) {
+            return API::error('invalid_product','เลือกสินค้าที่เผยแพร่และมีหน้าสาธารณะบนเว็บไซต์นี้',404);
+        }
+        if ($confirmedUrl === null) { return ['url'=>$url,'name'=>$product->get_name()]; }
+        if ($url !== $confirmedUrl) { return API::error('probe_url_changed','URL สินค้าเปลี่ยน กรุณาตรวจหน้าที่จะล้างอีกครั้ง',409); }
+        $result = self::manualPurge(['files'=>[['url'=>$url]]], 'probe', 61);
+        return is_wp_error($result) ? $result : $result+['url'=>$url];
+    }
+
+    public static function purgeAll(mixed $input): array|\WP_Error {
+        if (!current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
+        $site = wp_parse_url(home_url('/'));
+        if (!is_array($input) || array_keys($input)!==['hostname'] || !is_string($input['hostname'])
+            || empty($site['host']) || trim($input['hostname'])!==$site['host']) {
+            return API::error('invalid_confirmation','พิมพ์ชื่อโดเมนของเว็บเพื่อยืนยันการล้างแคชทั้ง Zone',400);
+        }
+        if (($site['scheme']??'')!=='https') { return API::error('cache_https_required','ต้องใช้เว็บไซต์ HTTPS ก่อนล้างแคชทั้ง Zone',409); }
+        return self::manualPurge(['purge_everything'=>true], 'purge_all', 301);
+    }
+
+    private static function manualPurge(array $payload, string $origin, int $cooldown): array|\WP_Error {
+        global $wpdb;
+        $lock = 'sdd:cf:probe:' . substr(hash('sha256', DB_NAME . ':' . $wpdb->prefix), 0, 36);
+        if ((string)$wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s,0)', $lock)) !== '1') {
+            return API::error('probe_busy','กำลังส่งคำขอ Purge จากหน้าจัดการ กรุณารอผลก่อน',409);
+        }
+        try {
+            $zone = self::zone();
+            $token = self::token();
+            if (!preg_match('/^[a-f0-9]{32}$/D',$zone) || $token === '') {
+                return API::error('probe_not_configured','ตั้งค่า Zone ID และ API Token ของ Cloudflare ก่อนทดสอบ',409);
+            }
+            if ($origin==='purge_all' && !CachePurge::liveVerified()) {
+                return API::error('live_not_verified','ตรวจการเชื่อมต่อ Cloudflare ก่อนล้างแคชทั้ง Zone',409);
+            }
+            $wait = max((int)get_option('sdd_cf_probe_after',0),(int)get_option('sdd_cache_throttle_until',0))-time();
+            if ($wait > 0) { return API::error('probe_rate_limited','ยังส่ง Purge จากหน้าจัดการซ้ำไม่ได้ กรุณารอ '.$wait.' วินาที',429,['retry_after'=>$wait]); }
+            if (!update_option('sdd_cf_probe_after',time()+$cooldown,false)) {
+                return API::error('probe_unavailable','ยังเริ่มทดสอบ Purge ไม่ได้ กรุณาลองใหม่ภายหลัง',503);
+            }
+            $result = self::request($zone,$token,$payload,$origin,[]);
+            update_option('sdd_cf_probe_after',time()+max($cooldown,(int)$result['retry_after']),false);
+            if ($result['code']==='debug_unavailable') {
+                return API::error('debug_unavailable','เริ่มบันทึกประวัติไม่ได้ กรุณาตรวจสถานะ Debug ก่อนล้างแคชทั้ง Zone',503);
+            }
+            return ['ok'=>$result['ok'],'http_status'=>$result['http_status'],'code'=>$result['code']];
+        } finally {
+            $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
+        }
+    }
+
     private static function request(string $zone, string $token, array $payload, string $origin, array $jobIds, ?string $runId = null): array {
         $start = hrtime(true);
         $historyId = 0;
         if (class_exists(DebugHistory::class)) {
             $kind = array_key_first($payload);
-            $historyId = DebugHistory::startCloudflare($origin, $jobIds, $kind, count($payload[$kind]), $start, $runId);
+            $historyId = DebugHistory::startCloudflare($origin, $jobIds, $kind, $kind==='purge_everything' ? 0 : count($payload[$kind]), $start, $runId);
+        }
+        if ($origin==='purge_all' && !$historyId) {
+            return ['ok'=>false,'permanent'=>false,'code'=>'debug_unavailable','retry_after'=>0];
         }
         $start = hrtime(true);
         $r = wp_remote_post('https://api.cloudflare.com/client/v4/zones/' . $zone . '/purge_cache', [
@@ -146,10 +207,11 @@ final class CloudflareClient {
         $body = $networkError ? null : json_decode(wp_remote_retrieve_body($r), true);
         $accepted = $http >= 200 && $http < 300 && is_array($body) && ($body['success'] ?? null) === true && empty($body['errors']);
         if ($historyId) { DebugHistory::finishCloudflare($historyId, $http, $accepted, $start); }
-        if ($networkError) { return ['ok'=>false,'permanent'=>false,'code'=>'network','retry_after'=>0]; }
-        if ($accepted) { return ['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0]; }
+        $meta = in_array($origin,['probe','purge_all'],true) ? ['http_status'=>$http] : [];
+        if ($networkError) { return ['ok'=>false,'permanent'=>false,'code'=>'network','retry_after'=>0]+$meta; }
+        if ($accepted) { return ['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0]+$meta; }
         $header = (string)wp_remote_retrieve_header($r, 'retry-after');
         $after = ctype_digit($header) ? (int)$header : ($header !== '' ? max(0, (int)strtotime($header) - time()) : 0);
-        return ['ok'=>false,'permanent'=>in_array($http,[400,401,403,404,422],true), 'code'=>'cloudflare_' . (int)$http, 'retry_after'=>$after];
+        return ['ok'=>false,'permanent'=>in_array($http,[400,401,403,404,422],true), 'code'=>'cloudflare_' . (int)$http, 'retry_after'=>$after]+$meta;
     }
 }

@@ -202,17 +202,17 @@ namespace {
         $check(count($calls)===2&&!$options['sdd_cache_settings']['dispatch_enabled'],'Completing the backlog does not enable ordinary sending');
 
         $reset();$options['sdd_cache_settings']['dispatch_enabled']=false;
-        $id=$make(2,true);$draft=$command('preview');$command('start',['id'=>$draft['id'],'pace'=>'continuous']);
+        $id=$make(1,true,false,false);$draft=$command('preview');$command('start',['id'=>$draft['id'],'pace'=>'continuous']);
         $response=['ok'=>false,'permanent'=>false,'code'=>'cloudflare_429','retry_after'=>120];
         \SDD\CachePurge::dispatch();
-        $check(count($calls)===1&&count($calls[0])===1&&$job($id)['status']==='retry_wait','Backlog limits prefixes and keeps rate-limited targets queued');
+        $check(count($calls)===1&&count($calls[0])===1&&$job($id)['status']==='retry_wait','URL-only backlog retains rate-limited targets');
         $GLOBALS['epochOffset']=61;\SDD\CachePurge::dispatch();
         $check(count($calls)===1,'Backlog still honors a longer Retry-After');
         $command('pause',['id'=>$draft['id']]);$GLOBALS['epochOffset']=121;\SDD\CachePurge::dispatch();
         $check(count($calls)===1&&$backlog()['state']==='paused','Manual pause survives subsequent dispatches');
 
         $reset();$options['sdd_cache_settings']['dispatch_enabled']=false;
-        $id=$make(1,true);$draft=$command('preview');$command('start',['id'=>$draft['id'],'pace'=>'continuous']);
+        $id=$make(1,true,false,false);$draft=$command('preview');$command('start',['id'=>$draft['id'],'pace'=>'continuous']);
         $wpdb->failSql='SELECT t.*,j.mode,j.snapshot_json';\SDD\CachePurge::dispatch();
         $check(!$calls&&$backlog()['state']==='paused'&&$backlog()['reason']==='queue_read'&&$job($id)['status']==='processing','A failed queue read pauses backlog without losing the job');
         $command('resume',['id'=>$draft['id'],'pace'=>'continuous']);
@@ -227,6 +227,19 @@ namespace {
         };
         \SDD\CachePurge::dispatch();
         $check(!$calls&&$backlog()['state']==='paused'&&(int)$wpdb->get_var("SELECT attempts FROM $t LIMIT 1")===0,'Pause after claim and before reservation returns the unsent lease');
+        $reset();$options['sdd_cache_settings']['dispatch_enabled']=false;
+        $id=$make(1,true);
+        $draft=$command('preview');
+        $check($draft['counts']['ready']===0&&$draft['counts']['jobs_with_other_targets']===1
+            &&$command('start',['id'=>$draft['id'],'pace'=>'once'])->code==='backlog_preview_expired','Prefix-only backlog has no eligible URL targets');
+        $payload=wp_json_encode(['url'=>'https://fixture.test/product/precise/','headers'=>['CF-Device-Type'=>'mobile']]);
+        $wpdb->insert($t,['outbox_id'=>$id,'target_hash'=>hash('sha256',$payload),'payload_json'=>$payload,'status'=>'pending','next_attempt_at'=>0]);
+        $draft=$command('preview');
+        $check($draft['counts']['prepared_unique']===1&&$draft['counts']['jobs_with_other_targets']===1,'Preview distinguishes exact URL and retained prefix in the same job');
+        $command('start',['id'=>$draft['id'],'pace'=>'continuous']);\SDD\CachePurge::dispatch();
+        $check(count($calls)===1&&count($calls[0])===1&&!isset($calls[0][0]['kind'])&&$calls[0][0]['headers']['CF-Device-Type']==='mobile','Backlog sends only the exact URL and its cache key');
+        $check($backlog()['state']==='finished'&&$job($id)['status']==='processing'&&(int)$wpdb->get_var("SELECT COUNT(*) FROM $t WHERE outbox_id=$id AND status='pending'")===1,'URL-only round finishes without acknowledging prefix coverage');
+
         $reset();$options['sdd_cache_settings']['dispatch_enabled']=false;
         for ($i=0; $i<1200; $i++) { $make(1,true,false,false); }
         $draft=$command('preview');

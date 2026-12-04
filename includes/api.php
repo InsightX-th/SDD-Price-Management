@@ -34,6 +34,15 @@ final class API {
             ['/debug/rest', 'GET', static fn($r) => DebugHistory::listing('rest', $r->get_query_params()), 'sdd_view_system_logs'],
             ['/debug/rest', 'POST', static fn($r) => DebugHistory::setRest($r->get_json_params()), 'manage_options'],
             ['/debug/cloudflare', 'GET', static fn($r) => DebugHistory::listing('cloudflare', $r->get_query_params()), 'manage_options'],
+            ['/debug/cloudflare-test/(?P<id>[1-9][0-9]{0,17})', 'GET', static fn($r) => CloudflareClient::probeProduct((int)$r->get_url_params()['id']), 'manage_options'],
+            ['/debug/cloudflare-test/(?P<id>[1-9][0-9]{0,17})', 'POST', static function($r) {
+                $in = $r->get_json_params();
+                if (!is_array($in) || array_keys($in)!==['url'] || !is_string($in['url']) || strlen($in['url'])>2048) {
+                    return self::error('invalid_input','ตรวจ URL ก่อนยืนยันการทดสอบ',400);
+                }
+                return CloudflareClient::probeProduct((int)$r->get_url_params()['id'],$in['url']);
+            }, 'manage_options'],
+            ['/debug/cloudflare-purge-all', 'POST', static fn($r) => CloudflareClient::purgeAll($r->get_json_params()), 'manage_options'],
             ['/cache-connection', 'POST', static fn($r) => CloudflareClient::connect($r->get_json_params()), 'manage_options'],
             ['/cache-backlog', 'GET', static fn() => CacheBacklog::status(), 'manage_options'],
             ['/cache-backlog', 'POST', static fn($r) => CacheBacklog::command($r->get_json_params()), 'manage_options'],
