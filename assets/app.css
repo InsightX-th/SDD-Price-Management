@@ -1649,3 +1649,22 @@ body.toplevel_page_sdd-stock-price #wpbody-content{padding:0}
  .sdd-cache-overview{align-items:flex-start;flex-direction:column}
  .sdd-cache-jobs .sdd-card-heading{align-items:flex-start;flex-wrap:wrap}
 }
+
+.sdd-debug { max-width: 1160px; }
+.sdd-topbar .sdd-main-nav .sdd-debug-link {
+ display: flex;
+ align-items: center;
+ justify-content: center;
+ padding: 8px 16px;
+ color: #bfcfe5;
+ text-decoration: none;
+}
+.sdd-topbar .sdd-main-nav .sdd-debug-link:hover,
+.sdd-topbar .sdd-main-nav .sdd-debug-link:focus-visible {
+ background: #1d416e;
+ color: #fff;
+}
+@media (max-width: 700px) {
+ .sdd-topbar .sdd-main-nav:has(.sdd-debug-link) { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+ .sdd-topbar .sdd-main-nav .sdd-debug-link { padding-inline: 3px; font-size: 12px; }
+}
