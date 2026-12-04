@@ -2,6 +2,7 @@
 declare(strict_types=1);
 namespace SDD;
 final class Admin {
+    private static string $debugHook = '';
     public static function url(): string { return admin_url('admin.php?page=sdd-stock-price'); }
     public static function shortcut(\WP_Admin_Bar $bar): void {
         if (!current_user_can('sdd_view_products')) { return; }
@@ -26,12 +27,13 @@ final class Admin {
         });
         add_action('admin_menu', static function (): void {
             add_menu_page(__('สต็อก & ราคา', 'sdd-stock-price'), __('สต็อก & ราคา', 'sdd-stock-price'), 'sdd_view_products', 'sdd-stock-price', [self::class, 'page'], 'dashicons-tag', 56);
+            self::$debugHook = (string) add_submenu_page('sdd-stock-price', 'Debug', 'Debug', 'sdd_view_system_logs', 'sdd-stock-price-debug', [self::class, 'debugPage']);
         });
         add_action('admin_enqueue_scripts', static function ($hook): void {
-            if ($hook !== 'toplevel_page_sdd-stock-price') { return; }
+            if ($hook !== 'toplevel_page_sdd-stock-price' && (!self::$debugHook || $hook !== self::$debugHook)) { return; }
             wp_enqueue_style('sdd-stock-price', plugins_url('assets/app.css', SDD_FILE), [], SDD_VERSION . '.' . filemtime(dirname(SDD_FILE) . '/assets/app.css'));
             wp_enqueue_script('sdd-stock-price', plugins_url('assets/app.js', SDD_FILE), ['wp-element'], SDD_VERSION . '.' . filemtime(dirname(SDD_FILE) . '/assets/app.js'), true);
-            $config = ['logo' => plugins_url('assets/sounddd-logo.webp', SDD_FILE), 'api' => esc_url_raw(rest_url('sdd/v1/')), 'ajax' => admin_url('admin-ajax.php'), 'nonce' => wp_create_nonce('wp_rest'), 'login' => wp_login_url(admin_url('admin.php?page=sdd-stock-price')), 'back' => admin_url(), 'user' => wp_get_current_user()->display_name, 'userId' => get_current_user_id(), 'currency' => get_woocommerce_currency(), 'canImportPromotions' => TemporarySales::canImport(), 'canBulk' => current_user_can('sdd_bulk_edit'), 'canRollback' => current_user_can('sdd_rollback'), 'canSettings' => current_user_can('sdd_manage_settings'), 'canAudit' => current_user_can('sdd_view_audit'), 'canLogs' => current_user_can('sdd_view_system_logs'), 'canManageCache' => current_user_can('manage_options'), 'cacheCapture' => CachePurge::settings()['capture_enabled'], 'version' => SDD_VERSION, 'timezone' => wp_timezone_string()];
+            $config = ['debugPage' => $hook === self::$debugHook, 'debugUrl' => admin_url('admin.php?page=sdd-stock-price-debug'), 'workspaceUrl' => self::url(), 'schedulerUrl' => current_user_can('manage_woocommerce') && class_exists('ActionScheduler') ? admin_url('admin.php?page=wc-status&tab=action-scheduler&s=sdd_') : '', 'logo' => plugins_url('assets/sounddd-logo.webp', SDD_FILE), 'api' => esc_url_raw(rest_url('sdd/v1/')), 'ajax' => admin_url('admin-ajax.php'), 'nonce' => wp_create_nonce('wp_rest'), 'login' => wp_login_url(admin_url('admin.php?page=sdd-stock-price')), 'back' => admin_url(), 'user' => wp_get_current_user()->display_name, 'userId' => get_current_user_id(), 'currency' => get_woocommerce_currency(), 'canImportPromotions' => TemporarySales::canImport(), 'canBulk' => current_user_can('sdd_bulk_edit'), 'canRollback' => current_user_can('sdd_rollback'), 'canSettings' => current_user_can('sdd_manage_settings'), 'canAudit' => current_user_can('sdd_view_audit'), 'canLogs' => current_user_can('sdd_view_system_logs'), 'canManageCache' => current_user_can('manage_options'), 'cacheCapture' => CachePurge::settings()['capture_enabled'], 'version' => SDD_VERSION, 'timezone' => wp_timezone_string()];
             wp_add_inline_script('sdd-stock-price', 'window.SDD_CONFIG=' . wp_json_encode($config, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) . ';', 'before');
         });
         // Cookie-authenticated same-origin nonce refresh. No unauthenticated AJAX action is registered.
@@ -43,6 +45,11 @@ final class Admin {
         add_action('admin_notices', static function (): void {
             if (current_user_can('sdd_manage_settings') && !Schema::ready()) { echo '<div class="notice notice-error"><p>' . esc_html__('SoundDD schema ไม่พร้อม: หยุดการเขียน กรุณาตรวจแล้วเปิดใช้ปลั๊กอินใหม่', 'sdd-stock-price') . '</p></div>'; }
         });
+    }
+    public static function debugPage(): void {
+        if (!current_user_can('sdd_view_system_logs')) { wp_die(esc_html__('สิทธิ์ไม่เพียงพอ', 'sdd-stock-price')); }
+        nocache_headers();
+        echo '<div id="sdd-root" class="wrap"><p>กำลังโหลด Debug…</p></div>';
     }
     public static function page(): void {
         if (!current_user_can('sdd_view_products')) { wp_die(esc_html__('สิทธิ์ไม่เพียงพอ', 'sdd-stock-price')); }

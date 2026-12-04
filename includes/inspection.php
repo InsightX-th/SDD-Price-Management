@@ -73,7 +73,7 @@ final class Inspection {
             $state=!$next?($required?'warning':'idle'):($next<time()-300?'warning':'scheduled');
             $cron[]=['job'=>$hook,'next_at'=>$next?gmdate('c',$next):null,'state'=>$state];
         }
-        return ['version'=>SDD_VERSION,'schema_version'=>Schema::VERSION,'runtime'=>['php'=>PHP_VERSION,'wordpress'=>$GLOBALS['wp_version'],'woocommerce'=>defined('WC_VERSION')?WC_VERSION:null,'timezone'=>wp_timezone_string()], 'checks'=>$checks,'enable_reasons'=>$enableReasons,'production_verified'=>false,'queues'=>$queues,'cron'=>$cron,'wp_cron_disabled'=>defined('DISABLE_WP_CRON')&&DISABLE_WP_CRON,'cron_note'=>'เวลาที่แสดงเป็นกำหนดการ ยังไม่ใช่ผลทำงานสำเร็จ งานอัตโนมัติต้องมีผู้เข้าเว็บหรือระบบเรียกงานของเซิร์ฟเวอร์','server_time'=>gmdate('c')];
+        return ['cache_queue'=>current_user_can('manage_options') ? $cache : null,'version'=>SDD_VERSION,'schema_version'=>Schema::VERSION,'runtime'=>['php'=>PHP_VERSION,'wordpress'=>$GLOBALS['wp_version'],'woocommerce'=>defined('WC_VERSION')?WC_VERSION:null,'timezone'=>wp_timezone_string()], 'checks'=>$checks,'enable_reasons'=>$enableReasons,'production_verified'=>false,'queues'=>$queues,'cron'=>$cron,'wp_cron_disabled'=>defined('DISABLE_WP_CRON')&&DISABLE_WP_CRON,'cron_note'=>'เวลาที่แสดงเป็นกำหนดการ ยังไม่ใช่ผลทำงานสำเร็จ งานอัตโนมัติต้องมีผู้เข้าเว็บหรือระบบเรียกงานของเซิร์ฟเวอร์','server_time'=>gmdate('c')];
     }
     public static function audit(array $query): array|\WP_Error {
         if (!current_user_can('sdd_view_products') || !current_user_can('sdd_view_audit')) { return API::error('forbidden','สิทธิ์ดูประวัติไม่เพียงพอ',403); }
