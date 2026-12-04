@@ -104,7 +104,7 @@ final class CloudflareClient {
         return ['ok'=>true,'connection'=>self::connection()];
     }
     public static function configured(): bool { return preg_match('/^[a-f0-9]{32}$/D', self::zone()) === 1 && self::token() !== ''; }
-    public static function purge(array $files, ?string $expectedZone = null, array $jobIds = []): array {
+    public static function purge(array $files, ?string $expectedZone = null, array $jobIds = [], ?string $runId = null): array {
         $verification = (array)get_option('sdd_cf_connection', []);
         $zone = self::zone();
         $token = self::token();
@@ -120,7 +120,7 @@ final class CloudflareClient {
             else { $groups['files'][]=$file; }
         }
         foreach ($groups as $kind=>$values) {
-            $r = self::request($zone, $token, [$kind=>array_values(array_unique($values,SORT_REGULAR))], 'queue', $jobIds);
+            $r = self::request($zone, $token, [$kind=>array_values(array_unique($values,SORT_REGULAR))], $runId ? 'backlog' : 'queue', $jobIds, $runId);
             if (!$r['ok']) {
                 self::invalidateVerification($verification, $zone, $token, $r['code']);
                 return $r;
@@ -128,12 +128,12 @@ final class CloudflareClient {
         }
         return ['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0];
     }
-    private static function request(string $zone, string $token, array $payload, string $origin, array $jobIds): array {
+    private static function request(string $zone, string $token, array $payload, string $origin, array $jobIds, ?string $runId = null): array {
         $start = hrtime(true);
         $historyId = 0;
         if (class_exists(DebugHistory::class)) {
             $kind = array_key_first($payload);
-            $historyId = DebugHistory::startCloudflare($origin, $jobIds, $kind, count($payload[$kind]), $start);
+            $historyId = DebugHistory::startCloudflare($origin, $jobIds, $kind, count($payload[$kind]), $start, $runId);
         }
         $start = hrtime(true);
         $r = wp_remote_post('https://api.cloudflare.com/client/v4/zones/' . $zone . '/purge_cache', [

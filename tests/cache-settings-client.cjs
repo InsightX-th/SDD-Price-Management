@@ -43,7 +43,7 @@ test('pause keeps capturing new price changes and resume sends only saved settin
  const pause=app.calls.find(call=>call.route==='cache-settings');
  assert.equal(pause.body.capture_enabled,true);assert.equal(pause.body.dispatch_enabled,false);
  assert.match(app.text,/พักการส่งคำขอ/);
- await app.button('ส่งงานที่ค้างต่อ').props.onClick();await app.settle();
+ await app.button('เปิดส่งอัตโนมัติ').props.onClick();await app.settle();
  assert.equal(app.calls.filter(call=>call.route==='cache-settings').at(-1).body.dispatch_enabled,true);
  app.unmount();
 });
@@ -120,12 +120,12 @@ test('rejected active-token check reloads readiness and retains the original err
  const app=mount(route=>{if(route==='cache-connection'){rejected=true;throw new Error('Token ถูกปฏิเสธ');}return rejected?{...data,live_verified:false,connection:{...data.connection,verification_state:'recheck_required',last_failure:'cloudflare_403'}}:data;});await app.settle();
  await app.button('ตรวจการเชื่อมต่อและบันทึก').props.onClick();await app.settle();
  assert.match(app.text,/Token ถูกปฏิเสธ/);assert.match(app.text,/ต้องตรวจการเชื่อมต่อ Cloudflare/);
- assert.equal(app.button('ส่งงานที่ค้างต่อ'),undefined);app.unmount();
+ assert.equal(app.button('เปิดส่งอัตโนมัติ'),undefined);app.unmount();
 });
 
 test('a legacy token does not prevent resuming dry-run jobs',async()=>{
  const data=fixture();data.settings={...data.settings,dry_run:true,dispatch_enabled:false};data.queue={...data.queue,dry_run:true,dispatch_enabled:false,pending:2};data.live_verified=false;data.connection.verification_state='recheck_required';
- const app=mount(()=>data);await app.settle();assert.ok(app.button('ส่งงานที่ค้างต่อ'));assert.doesNotMatch(app.text,/ต้องตรวจการเชื่อมต่อ Cloudflare/);app.unmount();
+ const app=mount(()=>data);await app.settle();assert.ok(app.button('เปิดส่งอัตโนมัติ'));assert.doesNotMatch(app.text,/ต้องตรวจการเชื่อมต่อ Cloudflare/);app.unmount();
 });
 
 test('queued jobs can be closed during a pause but never while actively dispatching',async()=>{

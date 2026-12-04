@@ -2,15 +2,18 @@
 /** Isolated MySQL integration. Requires a newly initialized, socket-only server in /private/tmp. */
 declare(strict_types=1);
 namespace SDD {
+    function time(): int {return \time()+($GLOBALS['epochOffset']??0);}
     function microtime(bool $asFloat=false): float|string {return $asFloat?\microtime(true)+($GLOBALS['clockOffset']??0):\microtime();}
 }
 namespace {
     const ARRAY_A='ARRAY_A';const DB_NAME='sdd_worker_fixture';const SDD_CF_LIVE_VERIFIED=true;
+    final class WP_Error {public function __construct(public string $code) {}}
+    function is_wp_error(mixed $value): bool {return $value instanceof WP_Error;}
     $session=json_decode(file_get_contents('/private/tmp/sdd-worker-mysql-session.json'),true,512,JSON_THROW_ON_ERROR);
     if(!str_starts_with($session['root'],'/private/tmp/sdd-worker-mysql-')||$session['socket']!==$session['root'].'/mysql.sock'){throw new RuntimeException('Disposable socket-only server required');}
     mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
     final class WorkerDatabase {
-        public mysqli $dbh;public string $prefix='wp_', $last_error='';public int $insert_id=0;
+        public mysqli $dbh;public string $prefix='wp_', $options='wp_options', $last_error='';public int $insert_id=0;
         public array $queries=[];public mixed $beforeQuery=null;public ?string $failSql=null,$advanceSql=null;
         public string $failureMessage='injected';
         private bool $suppress=false;
@@ -43,6 +46,10 @@ namespace {
         }
     }
     $options=['sdd_cache_schema_version'=>'1'];$calls=[];$scheduled=[];$logs=[];$clockOffset=0;$response=['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0];
+    function get_current_user_id(): int {return $GLOBALS['fixtureActor']??1;}
+    function get_transient(string $key): mixed {return $GLOBALS['transients'][$key]??false;}
+    function set_transient(string $key,mixed $value,int $ttl): bool {$GLOBALS['transients'][$key]=$value;return true;}
+    function delete_transient(string $key): bool {unset($GLOBALS['transients'][$key]);return true;}
     function get_option(string $key,mixed $default=false): mixed {return $GLOBALS['options'][$key]??$default;}
     function update_option(string $key,mixed $value,bool $autoload=false): bool {$GLOBALS['options'][$key]=$value;return true;}
     function home_url(string $path): string {return 'https://fixture.test/';}
@@ -60,30 +67,33 @@ namespace {
     function wc_get_logger(): object {return new class {public function warning(string $event,array $context): void {$GLOBALS['logs'][]=[$event,$context];}};}
 }
 namespace SDD {
-    final class API {public static function requestId(): string {return 'fixture';}}
+    final class API {public static function requestId(): string {return 'fixture';} public static function error(string $code,string $message,int $status): \WP_Error {return new \WP_Error($code);}}
     final class SystemLogs {public const SOURCE='sdd-stock-price';public static function claimLogEmission(): bool {return true;}}
     final class CloudflareClient {
         public static function zone(): string {return 'fixture-zone';}
         public static function hasSavedCredentials(): bool {return false;}
+        public static function configured(): bool {return true;}
         public static function purge(array $files,?string $zone=null): array {$GLOBALS['calls'][]=$files;return $GLOBALS['response'];}
     }
 }
 namespace {
-    require __DIR__.'/../includes/cache-schema.php';require __DIR__.'/../includes/cache-urls.php';require __DIR__.'/../includes/cache-purge.php';
+    require __DIR__.'/../includes/cache-schema.php';require __DIR__.'/../includes/cache-urls.php';require __DIR__.'/../includes/cache-purge.php';require __DIR__.'/../includes/cache-backlog.php';
     $wpdb=new WorkerDatabase($session['socket']);$j=\SDD\CacheSchema::table('outbox');$t=\SDD\CacheSchema::table('targets');
     foreach(\SDD\CacheSchema::definitions() as $sql){if($wpdb->query($sql)===false){throw new RuntimeException($wpdb->last_error);}}
+    $wpdb->query("CREATE TABLE wp_options (option_name varchar(191) PRIMARY KEY, option_value longtext NOT NULL, autoload varchar(20) NOT NULL) ENGINE=InnoDB");
     $checks=0;$check=static function(bool $ok,string $label) use (&$checks): void {if(!$ok){throw new RuntimeException($label);}$checks++;};
     $reset=static function() use ($wpdb,$j,$t,&$options,&$calls,&$scheduled,&$clockOffset,&$response): void {
-        $wpdb->query("TRUNCATE $t");$wpdb->query("TRUNCATE $j");$wpdb->queries=[];$wpdb->beforeQuery=null;$wpdb->failSql=null;$wpdb->advanceSql=null;$wpdb->failureMessage='injected';
+        $wpdb->query("TRUNCATE $t");$wpdb->query("TRUNCATE $j");$wpdb->query("TRUNCATE wp_options");
+        $GLOBALS['epochOffset']=0;$GLOBALS['transients']=[];$wpdb->queries=[];$wpdb->beforeQuery=null;$wpdb->failSql=null;$wpdb->advanceSql=null;$wpdb->failureMessage='injected';
         $options=['sdd_cache_schema_version'=>'1','sdd_cache_settings'=>['capture_enabled'=>true,'dispatch_enabled'=>true,'dry_run'=>false]];
         $calls=[];$scheduled=[];$clockOffset=0;$response=['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0];
     };
-    $make=static function(int $count,bool $ready=false,bool $dry=false) use ($wpdb,$j,$t): int {
-        $entries=[];for($i=0;$i<$count;$i++){$entries[]=['url'=>'https://fixture.test/product/item-'.$i.'/','kind'=>'prefix','pages'=>1];}
+    $make=static function(int $count,bool $ready=false,bool $dry=false,bool $prefix=true) use ($wpdb,$j,$t): int {
+        $entries=[];for($i=0;$i<$count;$i++){$entries[]=['url'=>'https://fixture.test/product/item-'.$i.'/','pages'=>1]+($prefix?['kind'=>'prefix']:[]);}
         $snapshot=['entries'=>$entries,'devices'=>[''],'home'=>home_url('/'),'zone'=>'fixture-zone','pretty'=>true,'pagination_base'=>'page'];
         if($wpdb->insert($j,['item_id'=>wp_generate_uuid4(),'operation_id'=>wp_generate_uuid4(),'product_id'=>11,'source'=>'inline','mode'=>$dry?'dry_run':'live','status'=>$ready?'processing':'pending','snapshot_json'=>wp_json_encode($snapshot),'enumerated'=>$ready?1:0,'created_at'=>time(),'updated_at'=>time()])===false){throw new RuntimeException($wpdb->last_error);}
         $id=$wpdb->insert_id;
-        if($ready){foreach($entries as $entry){$payload=wp_json_encode(['url'=>$entry['url'],'kind'=>'prefix']);$wpdb->insert($t,['outbox_id'=>$id,'target_hash'=>hash('sha256',$payload),'payload_json'=>$payload,'status'=>'pending','next_attempt_at'=>0]);}}
+        if($ready){foreach($entries as $entry){$payload=wp_json_encode(['url'=>$entry['url']]+($prefix?['kind'=>'prefix']:[]));$wpdb->insert($t,['outbox_id'=>$id,'target_hash'=>hash('sha256',$payload),'payload_json'=>$payload,'status'=>'pending','next_attempt_at'=>0]);}}
         return $id;
     };
     $job=static fn(int $id)=>$wpdb->get_row("SELECT * FROM $j WHERE id=$id");
@@ -168,6 +178,64 @@ namespace {
         $reset();$id=$make(1,true);$options['sdd_cache_settings']['dispatch_enabled']=false;\SDD\CachePurge::dispatch();$check(!$calls,'Pause does not send queued work');
         $reset();$id=$make(1,true,true);$options['sdd_cache_settings']['dry_run']=true;\SDD\CachePurge::dispatch();$check(!$calls&&$job($id)['status']==='simulated','Dry run never calls Cloudflare');
         $check(!array_filter($wpdb->queries,static fn($sql)=>str_contains($sql,'wp_posts')||str_contains($sql,'wp_postmeta')),'Worker never changes product data');
+        $command=static fn(string $action,array $values=[])=>\SDD\CacheBacklog::command(['action'=>$action]+$values);
+        $backlog=static fn()=>\SDD\CacheBacklog::state();
+        $reset();$options['sdd_cache_settings']['dispatch_enabled']=false;
+        $old=$make(12,true,false,false);$newerAttention=$make(1,true,false,false);
+        $wpdb->query("UPDATE $j SET status='needs_attention' WHERE id=$newerAttention");
+        $draft=$command('preview');$late=$make(2,true,false,false);
+        $check($draft['counts']['ready']===1&&$draft['counts']['prepared_unique']===12&&$draft['counts']['attention']===1,'Backlog preview separates ready, unique and blocked jobs');
+        $GLOBALS['fixtureActor']=2;
+        $check($command('start',['id'=>$draft['id'],'pace'=>'once'])->code==='backlog_preview_expired','Preview is bound to the administrator');
+        $GLOBALS['fixtureActor']=1;
+        $start=$command('start',['id'=>$draft['id'],'pace'=>'once']);
+        $check($start['run']['state']==='running'&&!$calls&&!$options['sdd_cache_settings']['dispatch_enabled'],'Confirmation schedules the old backlog without enabling auto dispatch');
+        \SDD\CachePurge::dispatch();
+        $check(count($calls)===1&&count($calls[0])===10&&$backlog()['state']==='paused','Single request caps URL count and automatically pauses');
+        $check($job($late)['status']==='processing'&&$job($newerAttention)['status']==='needs_attention','New jobs and needs-attention jobs remain untouched');
+        $command('resume',['id'=>$draft['id'],'pace'=>'continuous']);
+        \SDD\CachePurge::dispatch();
+        $check(count($calls)===1,'Resuming and another worker invocation do not bypass the persisted cooldown');
+        $GLOBALS['epochOffset']=61;\SDD\CachePurge::dispatch();
+        $check(count($calls)===2&&count($calls[1])===2&&$job($old)['status']==='accepted'&&$backlog()['state']==='finished','The remaining scoped work finishes without draining newer work');
+        \SDD\CachePurge::dispatch();
+        $check(count($calls)===2&&!$options['sdd_cache_settings']['dispatch_enabled'],'Completing the backlog does not enable ordinary sending');
+
+        $reset();$options['sdd_cache_settings']['dispatch_enabled']=false;
+        $id=$make(2,true);$draft=$command('preview');$command('start',['id'=>$draft['id'],'pace'=>'continuous']);
+        $response=['ok'=>false,'permanent'=>false,'code'=>'cloudflare_429','retry_after'=>120];
+        \SDD\CachePurge::dispatch();
+        $check(count($calls)===1&&count($calls[0])===1&&$job($id)['status']==='retry_wait','Backlog limits prefixes and keeps rate-limited targets queued');
+        $GLOBALS['epochOffset']=61;\SDD\CachePurge::dispatch();
+        $check(count($calls)===1,'Backlog still honors a longer Retry-After');
+        $command('pause',['id'=>$draft['id']]);$GLOBALS['epochOffset']=121;\SDD\CachePurge::dispatch();
+        $check(count($calls)===1&&$backlog()['state']==='paused','Manual pause survives subsequent dispatches');
+
+        $reset();$options['sdd_cache_settings']['dispatch_enabled']=false;
+        $id=$make(1,true);$draft=$command('preview');$command('start',['id'=>$draft['id'],'pace'=>'continuous']);
+        $wpdb->failSql='SELECT t.*,j.mode,j.snapshot_json';\SDD\CachePurge::dispatch();
+        $check(!$calls&&$backlog()['state']==='paused'&&$backlog()['reason']==='queue_read'&&$job($id)['status']==='processing','A failed queue read pauses backlog without losing the job');
+        $command('resume',['id'=>$draft['id'],'pace'=>'continuous']);
+        \SDD\CacheBacklog::beginRound($backlog());
+        \SDD\CachePurge::dispatch();
+        $check(!$calls&&$backlog()['reason']==='interrupted','An unfinished worker is reported before another attempt can send');
+        $command('resume',['id'=>$draft['id'],'pace'=>'continuous']);
+        $wpdb->beforeQuery=static function(string $sql) use($wpdb,$command,$draft): void {
+            if (!str_starts_with($sql,"SELECT id FROM wp_sdd_cache_targets WHERE id IN")) { return; }
+            $wpdb->beforeQuery=null;
+            $command('pause',['id'=>$draft['id']]);
+        };
+        \SDD\CachePurge::dispatch();
+        $check(!$calls&&$backlog()['state']==='paused'&&(int)$wpdb->get_var("SELECT attempts FROM $t LIMIT 1")===0,'Pause after claim and before reservation returns the unsent lease');
+        $reset();$options['sdd_cache_settings']['dispatch_enabled']=false;
+        for ($i=0; $i<1200; $i++) { $make(1,true,false,false); }
+        $draft=$command('preview');
+        $check($draft['counts']['ready']===1200&&$draft['counts']['prepared_unique']===1,'Preview counts a large backlog without treating duplicate payloads as separate URLs');
+        $command('start',['id'=>$draft['id'],'pace'=>'once']);
+        \SDD\CachePurge::dispatch();
+        $check(count($calls)===1&&count($calls[0])===1&&$backlog()['state']==='paused'
+            &&(int)$wpdb->get_var("SELECT COUNT(*) FROM $j WHERE status='accepted'")===10,'Large backlog observes the batch cap and only acknowledges jobs that were actually claimed');
+
         echo "$checks isolated MySQL worker checks passed\n";
     }finally{$wpdb->dbh->query('DROP DATABASE '.DB_NAME);$wpdb->dbh->close();}
 }

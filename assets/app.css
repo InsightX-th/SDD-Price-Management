@@ -1718,3 +1718,15 @@ body.toplevel_page_sdd-stock-price #wpbody-content{padding:0}
  color: #174b89;
 }
 .sdd-debug-text-inline .sdd-debug-text-tools { padding-top: 10px; }
+
+.sdd-cache-backlog {
+ margin: 16px 0;
+ padding: 16px;
+ border: 1px solid #dbe6f4;
+ border-radius: 10px;
+}
+.sdd-cache-backlog h4 { margin: 0; }
+.sdd-cache-backlog .sdd-actions { flex-wrap: wrap; }
+.sdd-cache-backlog .sdd-actions label { display: inline-flex; gap: 8px; align-items: center; }
+.sdd-backlog-counts { padding-inline-start: 20px; }
+.sdd-cache-backlog-preview { border-top: 1px solid #dbe6f4; padding-top: 12px; }
