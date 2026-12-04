@@ -35,6 +35,8 @@ final class API {
             ['/debug/rest', 'POST', static fn($r) => DebugHistory::setRest($r->get_json_params()), 'manage_options'],
             ['/debug/cloudflare', 'GET', static fn($r) => DebugHistory::listing('cloudflare', $r->get_query_params()), 'manage_options'],
             ['/cache-connection', 'POST', static fn($r) => CloudflareClient::connect($r->get_json_params()), 'manage_options'],
+            ['/cache-backlog', 'GET', static fn() => CacheBacklog::status(), 'manage_options'],
+            ['/cache-backlog', 'POST', static fn($r) => CacheBacklog::command($r->get_json_params()), 'manage_options'],
             ['/cache-settings', 'GET', static fn() => CachePurge::configResponse(), 'manage_options'],
             ['/cache-settings', 'POST', static fn($r) => CachePurge::saveSettings($r->get_json_params()), 'manage_options'],
             ['/cache-health', 'GET', static function($r) {

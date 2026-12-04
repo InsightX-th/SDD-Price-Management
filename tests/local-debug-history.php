@@ -1,6 +1,7 @@
 <?php
 /** Run using WP-CLI eval-file on a disposable local installation with WooCommerce active. */
-use SDD\{CloudflareClient, DebugHistory};
+use SDD\{CachePurge, CacheSchema, CloudflareClient, DebugHistory};
+global $wpdb;
 
 if (wp_get_environment_type() !== 'local' || home_url('/') !== 'https://fixture.test/') {
     throw new RuntimeException('Disposable fixture site required.');
@@ -30,7 +31,7 @@ function debugRequest(string $method, string $path, array $query = [], ?array $b
 
 debugUser((int)get_user_by('login', 'fixtureadmin')->ID);
 DebugHistory::migrate();
-debugCheck(get_option('sdd_debug_schema_version') === '1', 'Debug migration creates isolated storage');
+debugCheck(get_option('sdd_debug_schema_version') === '2', 'Debug migration creates isolated storage');
 debugCheck(debugRequest('GET', 'debug/rest')->get_data()['enabled'] === false, 'REST starts disabled');
 debugCheck(debugRequest('GET', 'session')->get_status() === 200, 'normal session API works');
 debugCheck(debugRequest('GET', 'debug/rest')->get_data()['items'] === [], 'disabled REST does not log');
@@ -82,10 +83,46 @@ debugCheck($httpCalls === 5 && count($cloud) === 5 && array_column($cloud, 'outc
 debugCheck($cloud[2]['job_ids'] === ['17','18'] && $cloud[2]['target_kind'] === 'prefixes' && $cloud[4]['origin'] === 'connection', 'Cloudflare history links every affected job and distinguishes connection checks');
 debugCheck(!preg_match('/fixture-private|fixture-response|fixture-prefix|a{32}/', wp_json_encode($cloud)), 'Cloudflare history omits tokens, zone, URLs and body');
 
+debugCheck(CacheSchema::migrate(), 'cache queue schema is available');
+update_option('sdd_cache_settings', array_replace(CachePurge::settings(), ['dry_run'=>false,'dispatch_enabled'=>false]), false);
+$httpStatus = 200;
+$queue = CacheSchema::table('outbox');
+$targets = CacheSchema::table('targets');
+$fixtureJob = static function () use ($wpdb, $queue, $targets, $zone): int {
+    $snapshot=['home'=>home_url('/'),'zone'=>$zone,'pretty'=>true,'pagination_base'=>'page','devices'=>[''],'entries'=>[]];
+    $wpdb->insert($queue, [
+        'item_id'=>wp_generate_uuid4(),'operation_id'=>wp_generate_uuid4(),'product_id'=>100,'source'=>'inline',
+        'mode'=>'live','status'=>'processing','snapshot_json'=>wp_json_encode($snapshot),
+        'enumerated'=>1,'created_at'=>time(),'updated_at'=>time(),
+    ]);
+    $job=(int)$wpdb->insert_id;
+    $payload=wp_json_encode(['url'=>home_url('/fixture-backlog/'),'kind'=>'prefix']);
+    $wpdb->insert($targets, [
+        'outbox_id'=>$job,'target_hash'=>hash('sha256',$payload),'payload_json'=>$payload,
+        'status'=>'pending','next_attempt_at'=>0,
+    ]);
+    return $job;
+};
+$old=$fixtureJob();
+$preview=debugRequest('POST','cache-backlog',[],['action'=>'preview'])->get_data();
+$new=$fixtureJob();
+$run=debugRequest('POST','cache-backlog',[],['action'=>'start','id'=>$preview['id'],'pace'=>'once'])->get_data()['run'];
+CachePurge::dispatch();
+$log=debugRequest('GET','debug/cloudflare',['run_id'=>$run['id']])->get_data()['items'];
+debugCheck(count($log)===1 && $log[0]['origin']==='backlog' && $log[0]['run_id']===$run['id'] && $log[0]['job_ids']=== [(string)$old],
+    'Real REST starts a scoped dispatch and links the correct job in Debug');
+debugCheck($wpdb->get_var($wpdb->prepare("SELECT status FROM $queue WHERE id=%d",$new))==='processing'
+    && debugRequest('GET','cache-backlog')->get_data()['run']['state']==='finished', 'Finishing one run keeps newer jobs out');
+$wpdb->delete($targets,['outbox_id'=>$new]);
+$wpdb->delete($targets,['outbox_id'=>$old]);
+$wpdb->delete($queue,['id'=>$new]);
+$wpdb->delete($queue,['id'=>$old]);
+
 $manager = get_user_by('login', 'fixturemanager')->ID ?? wp_insert_user(['user_login' => 'fixturemanager', 'user_pass' => wp_generate_password(), 'role' => 'shop_manager']);
 debugUser((int)$manager);
 debugCheck(debugRequest('GET', 'debug/rest')->get_status() === 200 && debugRequest('GET', 'debug/cloudflare')->get_status() === 403
-    && debugRequest('POST', 'debug/rest', [], ['enabled' => false])->get_status() === 403, 'shop manager can read REST history only');
+    && debugRequest('POST', 'debug/rest', [], ['enabled' => false])->get_status() === 403
+    && debugRequest('GET', 'cache-backlog')->get_status() === 403, 'shop manager can read REST history only');
 $customer = get_user_by('login', 'fixturecustomer')->ID ?? wp_insert_user(['user_login' => 'fixturecustomer', 'user_pass' => wp_generate_password(), 'role' => 'customer']);
 debugUser((int)$customer);
 debugCheck(debugRequest('GET', 'debug/rest')->get_status() === 403 && debugRequest('GET', 'debug/cloudflare')->get_status() === 403, 'customer cannot read either history');

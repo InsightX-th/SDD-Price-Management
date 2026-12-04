@@ -3,7 +3,7 @@ declare(strict_types=1);
 namespace SDD;
 
 final class DebugHistory {
-    private const VERSION = '1';
+    private const VERSION = '2';
     private const LIMIT = 10000;
     private const DAYS = 7;
     private const PAGE_SIZE = 25;
@@ -32,8 +32,8 @@ final class DebugHistory {
     }
 
     public static function migrate(): void {
-        if (self::ready() || get_transient('sdd_debug_schema_attempt')) { return; }
-        set_transient('sdd_debug_schema_attempt', '1', HOUR_IN_SECONDS);
+        if (self::ready() || get_transient('sdd_debug_schema_attempt_'.self::VERSION)) { return; }
+        set_transient('sdd_debug_schema_attempt_'.self::VERSION, '1', HOUR_IN_SECONDS);
         global $wpdb;
         $table = self::table();
         require_once ABSPATH . 'wp-admin/includes/upgrade.php';
@@ -52,12 +52,14 @@ final class DebugHistory {
  target_kind varchar(10) NOT NULL DEFAULT '',
  target_count smallint unsigned NOT NULL DEFAULT 0,
  job_ids varchar(420) NOT NULL DEFAULT '',
+ run_id char(36) NOT NULL DEFAULT '',
  PRIMARY KEY  (id),
  KEY kind_id (kind,id),
+ KEY run_id (run_id,id),
  KEY occurred (occurred)
 ) " . $wpdb->get_charset_collate() . ';');
             $columns = $wpdb->get_col("SHOW COLUMNS FROM $table");
-            if (!$wpdb->last_error && !array_diff(['id','kind','occurred','method','route','status','duration_ms','outcome','origin','target_kind','target_count','job_ids'], $columns)) {
+            if (!$wpdb->last_error && !array_diff(['id','kind','occurred','method','route','status','duration_ms','outcome','origin','target_kind','target_count','job_ids','run_id'], $columns)) {
                 update_option('sdd_debug_schema_version', self::VERSION, false);
             }
         } catch (\Throwable) { /* Retry optional storage setup after the cooldown. */ }
@@ -97,11 +99,12 @@ final class DebugHistory {
         return $response;
     }
 
-    public static function startCloudflare(string $origin, array $jobs, string $kind, int $count, int|float $start): int {
+    public static function startCloudflare(string $origin, array $jobs, string $kind, int $count, int|float $start, ?string $runId = null): int {
         $ids = array_values(array_unique(array_filter(array_map('intval', $jobs), static fn(int $id): bool => $id > 0)));
         return self::append('cloudflare', 'POST', '/client/v4/zones/{zone}/purge_cache', 0, $start, [
             'outcome' => 'started',
-            'origin' => $origin === 'connection' ? 'connection' : 'queue',
+            'origin' => in_array($origin, ['connection','backlog'], true) ? $origin : 'queue',
+            'run_id' => $runId && preg_match('/^[a-f0-9-]{36}$/D',$runId) ? $runId : '',
             'target_kind' => $kind === 'prefixes' ? 'prefixes' : 'files',
             'target_count' => $count,
             'job_ids' => implode(',', array_slice($ids, 0, 20)),
@@ -164,8 +167,10 @@ final class DebugHistory {
         $page = $query['page'] ?? '1';
         $status = $query['status'] ?? '';
         $route = $query['route'] ?? '';
-        if (array_diff(array_keys($query), ['page','status','route']) || !is_string($page) || !preg_match('/^[1-9][0-9]{0,2}$/D', $page)
+        $runId = $query['run_id'] ?? '';
+        if (array_diff(array_keys($query), ['page','status','route','run_id']) || !is_string($page) || !preg_match('/^[1-9][0-9]{0,2}$/D', $page)
             || !in_array($status, ['', '2xx', '3xx', '4xx', '5xx', 'unconfirmed'], true)
+            || !is_string($runId) || ($runId!=='' && ($kind!=='cloudflare' || !preg_match('/^[a-f0-9-]{36}$/D',$runId)))
             || !is_string($route) || ($route !== '' && ($kind !== 'rest' || !isset(self::$routes[$route])))) {
             return API::error('invalid_query', 'ตรวจตัวกรองประวัติ API อีกครั้ง', 400);
         }
@@ -179,6 +184,10 @@ final class DebugHistory {
             $where .= ' AND method=%s AND route=%s';
             array_push($params, $method, $path);
         }
+        if ($runId !== '') {
+            $where .= ' AND run_id=%s';
+            $params[] = $runId;
+        }
         if ($status === 'unconfirmed') {
             $where .= ' AND status=0';
         } elseif ($status !== '') {
@@ -188,7 +197,7 @@ final class DebugHistory {
         }
         $previous = $wpdb->suppress_errors();
         try {
-            $rows = $wpdb->get_results($wpdb->prepare("SELECT id,occurred,method,route,status,duration_ms,outcome,origin,target_kind,target_count,job_ids
+            $rows = $wpdb->get_results($wpdb->prepare("SELECT id,occurred,method,route,status,duration_ms,outcome,origin,target_kind,target_count,job_ids,run_id
                 FROM $table WHERE $where ORDER BY id DESC LIMIT %d OFFSET %d", ...[...$params, self::PAGE_SIZE + 1, ((int)$page - 1) * self::PAGE_SIZE]), ARRAY_A);
             if (!is_array($rows) || $wpdb->last_error) { return API::error('debug_unavailable', 'อ่านประวัติ API ไม่สำเร็จ', 503); }
         } finally {
@@ -202,7 +211,7 @@ final class DebugHistory {
         $routes = $kind === 'rest' ? array_keys(self::$routes) : [];
         sort($routes, SORT_STRING);
         $result = ['items' => $items, 'has_more' => count($rows) > self::PAGE_SIZE, 'routes' => $routes, 'enabled' => $kind === 'cloudflare' || self::restEnabled()];
-        if ($kind === 'cloudflare' && $items === [] && $status === '' && $page === '1') {
+        if ($kind === 'cloudflare' && $items === [] && $status === '' && $page === '1' && $runId === '') {
             $queue = CachePurge::summary();
             $result['queue_state'] = $queue['operational_state'];
             $result['queue_pending'] = $queue['pending'];
