@@ -10,12 +10,14 @@ final class TemporarySales {
         if (self::$booted) { return; } self::$booted = true;
         add_filter('cron_schedules', static function ($s) { $s['sdd_minute'] = ['interval' => 60, 'display' => 'SoundDD every minute']; return $s; });
         add_action('sdd_temporary_sale_tick', [self::class, 'tick'], 10, 2);
+        add_action('sdd_temporary_sale_continue', [self::class, 'scan']);
         add_action('sdd_temporary_sale_scan', [self::class, 'scan']);
+        add_action('sdd_temporary_sale_scan', [self::class, 'notifyLateSales'], 20);
         foreach (['added_post_meta','updated_post_meta','deleted_post_meta'] as $hook) { add_action($hook, [self::class, 'changed'], 10, 4); }
         add_action('woocommerce_after_product_object_save', [self::class, 'nativeSaved'], 99);
         add_action('admin_init', static function () {
             if (current_user_can('sdd_manage_settings') && get_option('sdd_schema_version') !== Schema::VERSION) { Schema::activate(); }
-            if (Schema::ready() && self::hasLive()) { self::scheduleScan(); }
+            if (Schema::ready() && (self::hasLive() || !empty(Policy::settings()['promotion_email_alerts']))) { self::scheduleScan(); }
         });
     }
     private static function table(): string { return Schema::table('temporary_sales'); }
@@ -67,7 +69,7 @@ final class TemporarySales {
             $allowedEnd = (doing_action('wc_product_end_scheduled_sale') || doing_action('woocommerce_scheduled_sales')) && $actual === $legacyEnd;
             if ($actual !== array_intersect_key($expected,array_flip(['regular_price','sale_price','sale_dates'])) && !$allowedEnd) {
                 self::update($row['id'], ['status'=>'needs_review','message'=>'พบการเปลี่ยนราคาแทรกในงาน native schedule ต้องตรวจสอบ']);
-            } else { self::update($row['id'], ['expected_json'=>wp_json_encode(array_merge($actual,array_intersect_key($expected,array_flip(['_revive_expired']))))]); }
+            } else { self::update($row['id'], ['expected_json'=>wp_json_encode(array_merge($actual,array_intersect_key($expected,array_flip(['_revive_expired','_reason']))))]); }
         }
     }
     private static function update(string $id, array $data): void {
@@ -81,7 +83,7 @@ final class TemporarySales {
     private static function row(string $id): ?array { global $wpdb; return $wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE id=%s', $id), ARRAY_A) ?: null; }
     private static function publicRow(array $r): array {
         $original = json_decode($r['original_json'], true);
-        return ['id' => $r['id'], 'product_id' => (string)$r['product_id'], 'status' => $r['status'], 'price' => $r['sale_price'], 'starts_at' => (string)$r['starts_at'], 'ends_at' => (string)$r['ends_at'], 'original' => $original, 'message' => $r['message'], 'updated_at' => str_replace(' ', 'T', $r['updated_at']) . 'Z', 'revive_expired' => (bool)(json_decode($r['expected_json'], true)['_revive_expired'] ?? false), 'reference_price' => self::reference($original, (int)$r['starts_at'])['price']];
+        return ['access_lost'=>self::lostAccess($r), 'id' => $r['id'], 'product_id' => (string)$r['product_id'], 'status' => $r['status'], 'price' => $r['sale_price'], 'starts_at' => (string)$r['starts_at'], 'ends_at' => (string)$r['ends_at'], 'original' => $original, 'message' => $r['message'], 'updated_at' => str_replace(' ', 'T', $r['updated_at']) . 'Z', 'revive_expired' => (bool)(json_decode($r['expected_json'], true)['_revive_expired'] ?? false), 'reference_price' => self::reference($original, (int)$r['starts_at'])['price']];
     }
     public static function listing(int $id): array|\WP_Error {
         if (!current_user_can('sdd_manage_settings') || !Policy::accessible($id, true)) { return API::error('forbidden', 'ไม่มีสิทธิ์จัดการโปรสินค้านี้', 403); }
@@ -108,7 +110,7 @@ final class TemporarySales {
         $items = Schema::table('operation_items');
         $rows = $wpdb->get_results($wpdb->prepare("SELECT o.operation_id,i.status,i.canonical_result_json
             FROM $ops o LEFT JOIN $items i ON i.operation_id=o.operation_id AND i.product_id=%d AND i.field='sale_price'
-            WHERE o.actor_id=%d AND o.kind='temporary_sale' AND o.operation_id IN (%s,%s)",
+            WHERE o.kind='temporary_sale' AND ((o.actor_id=%d AND o.operation_id=%s) OR o.operation_id=%s)",
             $productId,$plan['actor_id'],$plan['start_operation'],$plan['end_operation']), ARRAY_A);
         if ($wpdb->last_error) { return API::error('status_unavailable', 'อ่านผลคำสั่งไม่สำเร็จ กรุณาลองอีกครั้ง', 503); }
         $byId = array_column($rows, null, 'operation_id');
@@ -155,14 +157,17 @@ final class TemporarySales {
         global $wpdb;
         if (!current_user_can('sdd_manage_settings') || !current_user_can('sdd_edit_products') || !current_user_can('sdd_view_products') || !Policy::accessible($id, true)) { return API::error('forbidden', 'ไม่มีสิทธิ์จัดการโปรสินค้านี้', 403); }
         if (!Schema::ready()) { return API::error('schema_unavailable', 'Schema ไม่พร้อม', 503); }
-        if (!is_array($in) || array_diff(array_keys($in), ['operation_id','price','start','end','baseline','confirmed','zero_ack','revive_expired']) || !self::uuid($in['operation_id'] ?? null) || !Policy::integer($in['price'] ?? null) || ($in['confirmed'] ?? false) !== true || !is_array($in['baseline'] ?? null) || array_keys($in['baseline']) !== ['regular_price','sale_price','sale_dates'] || count(array_filter($in['baseline'], 'is_string')) !== 3 || (($in['price'] ?? '') === '0' && ($in['zero_ack'] ?? false) !== true)) { return API::error('invalid_input', 'ต้องยืนยันราคาและข้อมูลโปรให้ครบ', 400); }
+        if (!is_array($in) || array_diff(array_keys($in), ['operation_id','price','start','end','baseline','confirmed','zero_ack','revive_expired','large_change','reason']) || !self::uuid($in['operation_id'] ?? null) || !Policy::integer($in['price'] ?? null) || ($in['confirmed'] ?? false) !== true || !is_array($in['baseline'] ?? null) || array_keys($in['baseline']) !== ['regular_price','sale_price','sale_dates'] || count(array_filter($in['baseline'], 'is_string')) !== 3 || (($in['price'] ?? '') === '0' && ($in['zero_ack'] ?? false) !== true)) { return API::error('invalid_input', 'ต้องยืนยันราคาและข้อมูลโปรให้ครบ', 400); }
         if (array_key_exists('revive_expired', $in) && !is_bool($in['revive_expired'])) { return API::error('invalid_input', 'ตัวเลือกคืนโปรเดิมต้องเป็น boolean', 400); }
+        $reason=Policy::changeReason($in['reason']??'');
+        if (is_wp_error($reason)) { return $reason; }
         $revive = $in['revive_expired'] ?? false;
         $start = self::parseTime($in['start'] ?? null); $end = self::parseTime($in['end'] ?? null);
         if ($start === null || $end === null || $end <= $start) { return API::error('invalid_dates', 'วันเวลาสิ้นสุดต้องหลังวันเวลาเริ่ม', 400); }
         $op = $in['operation_id']; $actor = get_current_user_id();
         $identity=[$actor,$id,$in['price'],$start,$end,$in['baseline']];
         if ($revive) { $identity[]=['revive_expired'=>true]; }
+        if ($reason!=='') { $identity[]=['reason'=>$reason]; }
         $hash = hash('sha256', wp_json_encode($identity));
         $locks = []; $tx = false;
         $driver = null; $previousMode = null;
@@ -181,6 +186,9 @@ final class TemporarySales {
             if ($end <= time()) { return API::error('invalid_dates', 'เวลาจบต้องยังไม่ผ่าน หากเวลาเริ่มผ่านแล้วจะเริ่มทันที', 400); }
             $base = self::validatePlan($id, $in['price'], $start, $end, $in['baseline'], $revive, true);
             if (is_wp_error($base)) { return $base; }
+            if (($in['large_change']??false)!==true && Policy::priceWarning($base['sale_price'],$in['price'],$base['regular_price'])) {
+                return Policy::warningError();
+            }
             if (!self::scheduleScan()) { return API::error('scheduler_unavailable','ยังตั้งงานติดตามโปรไม่ได้ กรุณาลองอีกครั้ง',503); }
             // Prevent wpdb from replaying a write outside the transaction after reconnecting.
             $driver = new \mysqli_driver();
@@ -190,7 +198,7 @@ final class TemporarySales {
                 if (!Writer::holdsLock($lock)) { throw new \RuntimeException('Registration lock lost.'); }
             }
             if ($wpdb->query('START TRANSACTION') === false) { throw new \RuntimeException('Transaction failed.'); } $tx = true;
-            [$row, $result] = self::insertPlan($id, $op, $hash, $in['price'], $start, $end, $base, $revive);
+            [$row, $result] = self::insertPlan($id, $op, $hash, $in['price'], $start, $end, $base, $revive,$reason);
             if ($wpdb->query('COMMIT') === false) { throw new \RuntimeException('Commit outcome unknown.'); } $tx = false;
             self::schedule($row); return $result;
         } catch (\Throwable) {
@@ -225,12 +233,12 @@ final class TemporarySales {
         if ($existing) { return API::error('promotion_exists', 'มีโปรที่รอเริ่ม/กำลังใช้/รอตรวจแล้ว ต้องปิดรายการเดิมก่อน', 409); }
         return $base;
     }
-    private static function insertPlan(int $id, string $op, string $hash, string $price, int $start, int $end, array $base, bool $revive): array {
+    private static function insertPlan(int $id, string $op, string $hash, string $price, int $start, int $end, array $base, bool $revive,string $reason=''): array {
         global $wpdb; $actor = get_current_user_id();
         $now = gmdate('Y-m-d H:i:s');
-        $row = ['id'=>$op,'product_id'=>$id,'actor_id'=>$actor,'payload_hash'=>$hash,'status'=>'pending','starts_at'=>$start,'ends_at'=>$end,'sale_price'=>$price,'original_json'=>wp_json_encode($base),'expected_json'=>wp_json_encode(array_merge($base,['_revive_expired'=>$revive])),'start_operation'=>wp_generate_uuid4(),'end_operation'=>wp_generate_uuid4(),'message'=>'','created_at'=>$now,'updated_at'=>$now];
+        $row = ['id'=>$op,'product_id'=>$id,'actor_id'=>$actor,'payload_hash'=>$hash,'status'=>'pending','starts_at'=>$start,'ends_at'=>$end,'sale_price'=>$price,'original_json'=>wp_json_encode($base),'expected_json'=>wp_json_encode(array_merge($base,['_revive_expired'=>$revive,'_reason'=>$reason])),'start_operation'=>wp_generate_uuid4(),'end_operation'=>wp_generate_uuid4(),'message'=>'','created_at'=>$now,'updated_at'=>$now];
         $result = ['ok'=>true,'promotion'=>self::publicRow($row),'operation_id'=>$op]; $item = wp_generate_uuid4();
-        foreach ([[self::table(),$row], [Schema::table('operations'),['operation_id'=>$op,'actor_id'=>$actor,'kind'=>'temporary_plan','payload_hash'=>$hash,'status'=>'completed','created_at'=>$now,'updated_at'=>$now]], [Schema::table('operation_items'),['item_id'=>$item,'operation_id'=>$op,'product_id'=>$id,'field'=>'temporary_sale','base_value'=>$base['sale_price'],'base_revision'=>Writer::revision($id,'sale_price'),'target_value'=>$price,'status'=>'succeeded','canonical_result_json'=>wp_json_encode($result),'created_at'=>$now,'updated_at'=>$now]], [Schema::table('events'),['product_id'=>$id,'field'=>'temporary_sale','old_value'=>'','new_value'=>$op,'revision_before'=>0,'revision_after'=>0,'source'=>'temporary_sale_created','user_id'=>$actor,'operation_id'=>$op,'item_id'=>$item,'request_id'=>API::requestId(),'created_at'=>$now]]] as [$table,$data]) { if ($wpdb->insert($table,$data) === false) { throw new \RuntimeException('Plan registration failed.'); } }
+        foreach ([[self::table(),$row], [Schema::table('operations'),['operation_id'=>$op,'actor_id'=>$actor,'kind'=>'temporary_plan','payload_hash'=>$hash,'reason'=>$reason!==''?$reason:null,'status'=>'completed','created_at'=>$now,'updated_at'=>$now]], [Schema::table('operation_items'),['item_id'=>$item,'operation_id'=>$op,'product_id'=>$id,'field'=>'temporary_sale','base_value'=>$base['sale_price'],'base_revision'=>Writer::revision($id,'sale_price'),'target_value'=>$price,'status'=>'succeeded','canonical_result_json'=>wp_json_encode($result),'created_at'=>$now,'updated_at'=>$now]], [Schema::table('events'),['product_id'=>$id,'field'=>'temporary_sale','old_value'=>'','new_value'=>$op,'revision_before'=>0,'revision_after'=>0,'source'=>'temporary_sale_created','reason'=>$reason!==''?$reason:null,'user_id'=>$actor,'operation_id'=>$op,'item_id'=>$item,'request_id'=>API::requestId(),'created_at'=>$now]]] as [$table,$data]) { if ($wpdb->insert($table,$data) === false) { throw new \RuntimeException('Plan registration failed.'); } }
         return [$row, $result];
     }
     public static function canImport(): bool {
@@ -278,7 +286,7 @@ final class TemporarySales {
         return ['schedule'=>self::priceEditSummary($plan),'fingerprint'=>self::priceEditFingerprint($plan),
             'valid'=>self::priceEditCheck($plan,$product,$price)];
     }
-    public static function writePriceEdit(array $meta,array $acks,string $batchLock): array|\WP_Error {
+    public static function writePriceEdit(array $meta,array $acks,string $batchLock,string $reason=''): array|\WP_Error {
         if (!self::canImport() || !Policy::accessible((int)$meta['product_id'],true)) {
             return API::error('forbidden','ไม่มีสิทธิ์แก้โปรชั่วคราวของสินค้านี้',403);
         }
@@ -292,7 +300,7 @@ final class TemporarySales {
         try {
             self::$ownProduct=$id;
             return Writer::transition($id,['operation_id'=>$meta['child_operation'],'field'=>'sale_price',
-                'base_value'=>$snapshot['sale_price'],'base_revision'=>$meta['revisions']['sale_price'],'value'=>$value,'acknowledgements'=>$acks],
+                'base_value'=>$snapshot['sale_price'],'base_revision'=>$meta['revisions']['sale_price'],'value'=>$value,'acknowledgements'=>$acks,'reason'=>$reason],
                 ['expected'=>$snapshot,'revisions'=>$meta['revisions'],
                     'target'=>['sale_price'=>$value,'sale_dates'=>$snapshot['sale_dates']],
                     'promotion'=>$planId,'source'=>'temporary_reprice','kind'=>'bulk_temp_item','batch_lock'=>$batchLock,
@@ -306,7 +314,7 @@ final class TemporarySales {
                         }
                         return self::priceEditCheck($plan,$product,$meta['after']);
                     },
-                    'record'=>static function(array $values)use($meta,$planId,$active,$id){
+                    'record'=>static function(array $values)use($meta,$planId,$active,$id,$reason){
                         global $wpdb;
                         $plan=self::row($planId);
                         if (!$plan || (int)$plan['ends_at']<=time() || (!$active && (int)$plan['starts_at']<=time())) {
@@ -320,7 +328,7 @@ final class TemporarySales {
                         self::updateState($planId,$plan['status'],$data);
                         if (!$active && $wpdb->insert(Schema::table('events'),[
                             'product_id'=>$id,'field'=>'temporary_sale','old_value'=>$meta['before'],'new_value'=>$meta['after'],
-                            'revision_before'=>0,'revision_after'=>0,'source'=>'temporary_reprice','user_id'=>get_current_user_id(),
+                            'revision_before'=>0,'revision_after'=>0,'source'=>'temporary_reprice','reason'=>$reason!==''?$reason:null,'user_id'=>get_current_user_id(),
                             'operation_id'=>$meta['child_operation'],'request_id'=>API::requestId(),'created_at'=>gmdate('Y-m-d H:i:s'),
                         ])===false) { throw new \RuntimeException('Could not audit promotion update.'); }
                     }]);
@@ -364,13 +372,19 @@ final class TemporarySales {
             $seen[$id] = $row['row'];
             $row['regular_price'] = $row['base']['regular_price'] ?? null;
             $row['clears_schedule'] = !empty($row['permanent']) && ($row['base']['sale_dates'] ?? '|') !== '|';
+            $row['price_warning']=Policy::priceWarning($row['base']['sale_price'],$row['price'],$row['base']['regular_price']);
             unset($row['base'],$row['revisions']);
             $ready[] = $row;
         }
         foreach ($issues as &$issue) {
             if (!isset($issue['edit'])) { continue; }
-            $matches = self::nameMatches($issue['name']);
-            if (!$matches) { $matches = self::modelMatches($issue['name']); }
+            $identifier=$draft['identifier']??'product_name';
+            $matches=match($identifier){
+                'sku'=>Catalog::skuMatches($issue['name'],true),
+                'product_id'=>preg_match('/^[1-9][0-9]{0,17}$/D',$issue['name'])?[(int)$issue['name']]:[],
+                default=>self::nameMatches($issue['name']),
+            };
+            if (!$matches && $identifier==='product_name') { $matches = self::modelMatches($issue['name']); }
             $issue['price_context'] = null;
             if (count($matches) !== 1 || !Policy::accessible($matches[0],true)) { continue; }
             $product = wc_get_product($matches[0]);
@@ -591,7 +605,7 @@ final class TemporarySales {
         }
         $updated = array_replace($issue['values'],$values);
         $fields = [$issue['name'],$updated['price'],$updated['from'],$updated['until']];
-        $row = self::importRow($fields,$number,$issue['name'],$draft['mode'] ?? 'temporary');
+        $row = self::importRow($fields,$number,$issue['name'],$draft['mode'] ?? 'temporary',null,null,$draft['identifier']??'product_name');
         if (is_wp_error($row)) {
             $draft['errors'][$index] = self::importIssue($number,$fields,$row);
         } else {
@@ -627,7 +641,10 @@ final class TemporarySales {
         $header = array_shift($lines);
         $permanent = $mode === 'permanent';
         $columns = $permanent ? ['product_name','sale_price'] : ['product_name','sale_price','starts_at','ends_at'];
-        if (str_getcsv($header, ',', '"', '') !== $columns) {
+        $actual=str_getcsv((string)$header, ',', '"', '');
+        $identifier=$actual[0]??'';
+        if (in_array($identifier,['product_name','sku','product_id'],true)) { $columns[0]=$identifier; }
+        if ($actual !== $columns) {
             return API::error('invalid_header', 'หัวตารางต้องเป็น '.implode(', ',$columns).' ตามลำดับ', 400);
         }
         $rows = []; $errors = []; $count = 0;
@@ -641,7 +658,7 @@ final class TemporarySales {
             }
             $fields = array_pad(str_getcsv($line, ',', '"', ''),4,'');
             $name = trim((string)($fields[0] ?? ''));
-            $row = self::importRow($fields, $number, $name,$mode);
+            $row = self::importRow($fields, $number, $name,$mode,null,null,$identifier);
             if (is_wp_error($row)) {
                 $errors[] = self::importIssue($number,$fields,$row);
                 continue;
@@ -651,14 +668,14 @@ final class TemporarySales {
         if (!$count) { return API::error('empty_csv', 'เพิ่มสินค้าอย่างน้อย 1 รายการในไฟล์', 400); }
         $batch = wp_generate_uuid4();
         $draft = ['actor'=>get_current_user_id(),'timezone'=>wp_timezone_string(),'expires'=>time()+900,
-            'revision'=>1,'mode'=>$mode,'total'=>$count,'rows'=>$rows,'errors'=>$errors];
+            'revision'=>1,'mode'=>$mode,'identifier'=>$identifier,'total'=>$count,'rows'=>$rows,'errors'=>$errors];
         if (!set_transient('sdd_promo_csv_'.$batch,$draft,900)) {
             return API::error('preview_unavailable','ยังเก็บผลตรวจไม่ได้ กรุณาตรวจไฟล์อีกครั้ง',503);
         }
         return self::importReview($batch,$draft);
     }
 
-    private static function importRow(array $fields, int $number, string $name, string $mode, ?int $chosenId = null, ?string $chosenMethod = null): array|\WP_Error {
+    private static function importRow(array $fields, int $number, string $name, string $mode, ?int $chosenId = null, ?string $chosenMethod = null, string $identifier = 'product_name'): array|\WP_Error {
         if (count($fields) !== 4 || $name === '' || strlen($name) > 1024 || preg_match('/[\r\n]/', implode('', $fields))) {
             return API::error('invalid_row', 'กรอกชื่อสินค้า ราคา วันเริ่ม และวันจบให้ครบในแถวเดียว', 400);
         }
@@ -679,6 +696,16 @@ final class TemporarySales {
             }
         }
         $row = ['row'=>$number,'permanent'=>$permanent,'input'=>$name,'price'=>$price,'start'=>$start,'end'=>$end,'from'=>$from,'until'=>$until];
+        if ($chosenId===null && $identifier!=='product_name') {
+            $matches=$identifier==='product_id'
+                ? (preg_match('/^[1-9][0-9]{0,17}$/D',$name) && Policy::accessible((int)$name,true)?[(int)$name]:[])
+                : Catalog::skuMatches($name,true);
+            if (count($matches)!==1) {
+                return $row+['message'=>$matches?'SKU ซ้ำ กรุณาเลือกสินค้า':'ไม่พบ SKU หรือ ID ที่แก้ได้ กรุณาเลือกสินค้า'];
+            }
+            $chosenId=$matches[0];
+            $chosenMethod=$identifier==='sku'?'explicit_sku':'product_id';
+        }
         $byName = $chosenId === null ? self::nameMatches($name) : [$chosenId];
         $bySku = $chosenId === null ? Catalog::skuMatches($name,true) : [];
         $matches = array_values(array_unique(array_merge($byName,$bySku)));
@@ -790,7 +817,7 @@ final class TemporarySales {
             } else {
                 $saved = Writer::salePlan($row['id'],[
                     'operation_id'=>$row['operation'],'price'=>$row['price'],'dates'=>'|',
-                    'baseline'=>$row['base'],'base_revisions'=>$row['revisions'],'confirmed'=>true,
+                    'baseline'=>$row['base'],'base_revisions'=>$row['revisions'],'confirmed'=>true,'reason'=>$manifest['reason']??'',
                 ], static function () use ($row) {
                     $valid = self::validatePlan($row['id'],$row['price'],time(),time(),$row['base'],false);
                     return is_wp_error($valid) ? $valid : true;
@@ -956,9 +983,11 @@ final class TemporarySales {
         } finally { self::unlock([$lock]); }
     }
 
-    public static function importConfirm(string $batch, mixed $revision = null): array|\WP_Error {
+    public static function importConfirm(string $batch, mixed $revision = null, bool $largeChange = false,mixed $reasonInput=''): array|\WP_Error {
         if (!self::canImport()) { return API::error('forbidden', 'ไม่มีสิทธิ์นำเข้าโปร', 403); }
         if (!self::uuid($batch) || !Schema::ready()) { return API::error('invalid_batch', 'ไม่พบชุดนำเข้า', 404); }
+        $reason=Policy::changeReason($reasonInput);
+        if (is_wp_error($reason)) { return $reason; }
         global $wpdb;
         $lock = self::lock('operation:'.$batch);
         if (!$lock) { return API::error('lock_timeout', 'กำลังบันทึกชุดนี้ กรุณาตรวจผลอีกครั้ง', 409); }
@@ -982,6 +1011,9 @@ final class TemporarySales {
             }
             $cache = CachePurge::settings();
             if ($cache['capture_enabled'] && ($originError=CachePurge::originError($cache))) { return $originError; }
+            foreach ($status['rows'] as $row) {
+                if (!$largeChange && !empty($row['price_warning'])) { return Policy::warningError(); }
+            }
             $activeRows = array_filter($preview['rows'], static fn($row) => empty($preview['removed'][$row['row']]));
             $ids = [];
             foreach ($activeRows as $row) {
@@ -1001,6 +1033,12 @@ final class TemporarySales {
                     $matches = array_values(array_unique(array_merge(self::nameMatches($row['input']),Catalog::skuMatches($row['input'],true))));
                     $sameProduct = $sameProduct && $matches === [$row['id']];
                 }
+                if ($row['method']==='explicit_sku') {
+                    $sameProduct=$sameProduct && Catalog::skuMatches($row['input'],true)===[$row['id']];
+                }
+                if ($row['method']==='product_id') {
+                    $sameProduct=$sameProduct && (string)$row['id']===$row['input'];
+                }
                 if ($row['method'] === 'model') {
                     $sameProduct = $sameProduct && !self::nameMatches($row['input']) && !Catalog::skuMatches($row['input'],true) && self::modelMatches($row['input']) === [$row['id']];
                 }
@@ -1013,7 +1051,7 @@ final class TemporarySales {
                 $rows = array_values($activeRows);
                 foreach ($rows as &$row) { $row['operation'] = wp_generate_uuid4(); }
                 unset($row);
-                $manifest = ['revision'=>$preview['revision'],'rows'=>$rows,'results'=>[]];
+                $manifest = ['revision'=>$preview['revision'],'rows'=>$rows,'results'=>[],'reason'=>$reason];
                 $now = gmdate('Y-m-d H:i:s');
                 $operations = Schema::table('operations');
                 if ($wpdb->query($wpdb->prepare("INSERT INTO $operations
@@ -1046,7 +1084,7 @@ final class TemporarySales {
                 $op = wp_generate_uuid4();
                 $start=$startNow?$startedAt:$row['start'];
                 $hash = hash('sha256', wp_json_encode([get_current_user_id(),$row['id'],$row['price'],$start,$row['end'],$row['base']]));
-                [$plans[]] = self::insertPlan($row['id'],$op,$hash,$row['price'],$start,$row['end'],$row['base'],false);
+                [$plans[]] = self::insertPlan($row['id'],$op,$hash,$row['price'],$start,$row['end'],$row['base'],false,$reason);
             }
             $result = ['count'=>count($plans),'first_start'=>min(array_column($plans,'starts_at'))];
             if (($startNow?min(array_column($plans,'ends_at')):$result['first_start']) <= time()) {
@@ -1088,23 +1126,97 @@ final class TemporarySales {
             if ((int)$r[$key] > time()) { wp_schedule_single_event((int)$r[$key], 'sdd_temporary_sale_tick', [$r['id'], $key]); }
         }
     }
-    public static function scan(): void {
-        if (!Schema::ready()) { return; } global $wpdb;
-        $ids = $wpdb->get_col($wpdb->prepare('SELECT id FROM ' . self::table() . " WHERE (status='pending' AND starts_at<=%d) OR (status='active' AND ends_at<=%d) ORDER BY ends_at ASC LIMIT 20", time(),time()));
-        foreach ($ids as $id) { self::tick($id); }
+    /** Resume after the last attempted row, including failed attempts. Wrap on the next minute. */
+    public static function scan(): array|\WP_Error {
+        global $wpdb;
+        if (!Schema::ready()) { return API::error('schema_unavailable','ฐานข้อมูลยังไม่พร้อม',503); }
+        $lock=self::lock('temporary_scan');
+        if (!$lock) { return API::error('lock_timeout','กำลังตรวจโปรอยู่ กรุณารอสักครู่',409); }
+        try {
+            $cursor=get_option('sdd_sale_scan_cursor',[]);
+            $now=time();
+            $table=self::table();
+            $due="SELECT id, IF(status='active',0,1) AS priority, IF(status='active',ends_at,starts_at) AS due_at
+                FROM $table WHERE (status='active' AND ends_at<=%d) OR (status='pending' AND starts_at<=%d)";
+            $rows=$wpdb->get_results($wpdb->prepare("SELECT * FROM ($due) due
+                WHERE (priority,due_at,id) > (%d,%d,%s) ORDER BY priority,due_at,id LIMIT 101",
+                $now,$now,$cursor['priority']??-1,$cursor['due_at']??0,$cursor['id']??''),ARRAY_A);
+            if ($wpdb->last_error) { return API::error('scan_failed','อ่านรายการงานค้างไม่ได้',503); }
+            $deadline=microtime(true)+5;
+            $checked=$errors=0;
+            foreach ($rows as $row) {
+                if ($checked>=100 || microtime(true)>=$deadline) { break; }
+                if (!Writer::holdsLock($lock)) { return API::error('lock_timeout','การเชื่อมต่อเปลี่ยน กรุณาตรวจผลอีกครั้ง',503); }
+                $result=self::process($row['id'],false);
+                if (is_wp_error($result) || ($result['promotion']['status']??null)==='needs_review') { $errors++; }
+                $cursor=$row;
+                $checked++;
+            }
+            $more=count($rows)>$checked;
+            if ($more) {
+                update_option('sdd_sale_scan_cursor',$cursor,false);
+                if (!wp_next_scheduled('sdd_temporary_sale_continue')) {
+                    wp_schedule_single_event(time()+5,'sdd_temporary_sale_continue');
+                }
+            } else { delete_option('sdd_sale_scan_cursor'); }
+            $summary=['checked'=>$checked,'errors'=>$errors,'more'=>$more,'at'=>gmdate('c')];
+            update_option('sdd_sale_scan_result',$summary,false);
+            return $summary;
+        } finally { self::unlock([$lock]); }
+    }
+    public static function notifyLateSales(): void {
+        if (empty(Policy::settings()['promotion_email_alerts']) || !Schema::ready() || get_transient('sdd_promotion_alert_pause')) { return; }
+        $lock=self::lock('promotion_email_alert');
+        if (!$lock) { return; }
+        try {
+            if (get_transient('sdd_promotion_alert_pause')) { return; }
+            global $wpdb;
+            $count=$wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM '.self::table()." WHERE ends_at<=%d AND status IN ('active','needs_review','pending')",time()-300));
+            if ($wpdb->last_error || !(int)$count) { return; }
+            $to=get_option('admin_email');
+            if (!is_email($to)) { return; }
+            // Send a reminder at most every six hours, without product or customer details.
+            set_transient('sdd_promotion_alert_pause',1,900);
+            $message="พบโปรชั่วคราวที่เลยกำหนดจบและยังต้องตรวจสอบ ".$count." รายการ\n"
+                ."โปรดตรวจสอบผลการคืนราคาที่ภาพรวมงาน: ".Admin::url();
+            if (wp_mail($to,'[SoundDD] โปรชั่วคราวเลยกำหนดคืนราคา',$message)) {
+                set_transient('sdd_promotion_alert_pause',1,6*HOUR_IN_SECONDS);
+            } else { API::log('promotion_alert_failed'); }
+        } finally { self::unlock([$lock]); }
     }
     public static function tick(string $id, string $phase = ''): void { self::process($id, false); }
     public static function cancel(int $productId, string $id, mixed $in): array|\WP_Error {
         if (!current_user_can('sdd_manage_settings') || !current_user_can('sdd_edit_products') || !Policy::accessible($productId, true)) { return API::error('forbidden', 'ไม่มีสิทธิ์ปิดโปร', 403); }
         if (!Schema::ready() || !is_array($in) || array_diff(array_keys($in), ['confirmed','expected_status'])
             || ($in['confirmed'] ?? null) !== true
-            || (array_key_exists('expected_status',$in) && $in['expected_status'] !== 'needs_review')) {
+            || !in_array($in['expected_status']??null,['pending','active','needs_review'],true)) {
             return API::error('invalid_input', 'ต้องยืนยันปิดรายการโปร', 400);
         }
         $r = self::row($id); if (!$r || (int)$r['product_id'] !== $productId) { return API::error('not_found','ไม่พบโปรสินค้านี้',404); }
-        return self::process($id, true, $in['expected_status'] ?? null);
+        return self::process($id, true, $in['expected_status']);
     }
-    private static function process(string $id, bool $cancel, ?string $expectedStatus = null): array|\WP_Error {
+    private const LOST_ACCESS = 'ผู้สร้างโปรไม่มีสิทธิ์แก้สินค้าแล้ว หยุดอัตโนมัติ';
+
+    private static function lostAccess(array $row): bool {
+        // Older plans only recorded the reason as a message.
+        return $row['status']==='needs_review' && (
+            (json_decode($row['expected_json'],true)['_review_reason']??null)==='actor_access'
+            || $row['message']===self::LOST_ACCESS
+        );
+    }
+
+    private static function canRestore(): bool {
+        return current_user_can('manage_options') && current_user_can('sdd_manage_settings')
+            && current_user_can('sdd_edit_products') && current_user_can('sdd_view_products');
+    }
+    public static function restore(int $productId,string $id,mixed $input): array|\WP_Error {
+        if (!self::canRestore() || !Policy::accessible($productId,true)) { return API::error('forbidden','ไม่มีสิทธิ์รับช่วง',403); }
+        if (!is_array($input) || ($input['confirmed']??null)!==true || ($input['expected_status']??null)!=='needs_review') {
+            return API::error('invalid_input','กรุณายืนยันการรับช่วง',400);
+        }
+        return self::process($id,false,'needs_review',$productId);
+    }
+    private static function process(string $id, bool $cancel, ?string $expectedStatus = null, ?int $takeoverProduct = null): array|\WP_Error {
         global $wpdb;
         if (!Schema::ready()) { return API::error('schema_unavailable','Schema ไม่พร้อม',503); }
         $lock = self::lock('promotion:'.$id); if (!$lock) { return API::error('lock_timeout','กำลังประมวลผลโปร',503); }
@@ -1115,14 +1227,36 @@ final class TemporarySales {
                 return API::error('review_required', 'สถานะโปรเปลี่ยนแล้ว กรุณาตรวจข้อมูลล่าสุด', 409);
             }
             if (!in_array($r['status'],['pending','active','needs_review'],true)) { return ['ok'=>true,'promotion'=>self::publicRow($r)]; }
-            if ($cancel && $r['status'] !== 'active') { self::update($id,['status'=>'cancelled','message'=>$r['status']==='needs_review'?'ปิดรายการตรวจสอบแล้ว คงราคาปัจจุบัน':'ยกเลิกก่อนเริ่ม']); return ['ok'=>true,'promotion'=>self::publicRow(self::row($id))]; }
-            if ($r['status'] === 'needs_review') { return API::error('needs_review',$r['message'],409); }
+            if ($cancel && $r['status'] !== 'active') { self::updateState($id,$r['status'],['status'=>'cancelled','message'=>$r['status']==='needs_review'?'ปิดรายการตรวจสอบแล้ว คงราคาปัจจุบัน':'ยกเลิกก่อนเริ่ม']); return ['ok'=>true,'promotion'=>self::publicRow(self::row($id))]; }
+            $takeover=$takeoverProduct!==null;
+            if ($takeover) {
+                if ((int)$r['product_id']!==$takeoverProduct || !self::lostAccess($r)) {
+                    return API::error('review_required','รายการนี้รับช่วงคืนราคาไม่ได้',409);
+                }
+                $history=self::reviewOperations($takeoverProduct,$id);
+                if (is_wp_error($history)) { return $history; }
+                if ($history['start']['status']!=='succeeded' || $history['end']['status']!=='no_record') {
+                    return API::error('review_required','ต้องมีหลักฐานเริ่มโปรสำเร็จและยังไม่มีคำสั่งคืนราคา',409);
+                }
+            }
+            if (!$takeover && $r['status'] === 'needs_review') { return API::error('needs_review',$r['message'],409); }
             if (!$cancel && (($r['status']==='pending' && (int)$r['starts_at']>time()) || ($r['status']==='active' && (int)$r['ends_at']>time()))) { return ['ok'=>true,'promotion'=>self::publicRow($r)]; }
             if ($r['status']==='pending' && (int)$r['ends_at']<=time()) { self::update($id,['status'=>'needs_review','message'=>'เลยเวลาจบก่อนเริ่ม ไม่เปลี่ยนราคา กรุณาตรวจสอบและปิดรายการ']); return ['ok'=>true,'promotion'=>self::publicRow(self::row($id))]; }
-            if ($reasons=Policy::globalReasons()) { self::update($id,['message'=>implode('; ',$reasons).' — รอประมวลผล รวมถึงการคืนราคา']); return API::error('write_unavailable',implode('; ',$reasons),503); }
-            wp_set_current_user((int)$r['actor_id']);
+            if ($reasons=Policy::globalReasons()) {
+                if (!$takeover) {
+                    $wpdb->update(self::table(),['message'=>implode('; ',$reasons).' — รอประมวลผล รวมถึงการคืนราคา',
+                        'updated_at'=>gmdate('Y-m-d H:i:s')],['id'=>$id,'status'=>$r['status']]);
+                }
+                return API::error('write_unavailable',implode('; ',$reasons),503);
+            }
+            if (!$takeover) { wp_set_current_user((int)$r['actor_id']); }
             $pid=(int)$r['product_id'];
-            if (!current_user_can('sdd_manage_settings') || !current_user_can('sdd_edit_products') || !current_user_can('sdd_view_products') || !Policy::accessible($pid,true)) { self::update($id,['status'=>'needs_review','message'=>'ผู้สร้างโปรไม่มีสิทธิ์แก้สินค้าแล้ว หยุดอัตโนมัติ']); return API::error('needs_review','สิทธิ์ผู้สร้างโปรเปลี่ยน ต้องตรวจสอบ',409); }
+            if (!current_user_can('sdd_manage_settings') || !current_user_can('sdd_edit_products') || !current_user_can('sdd_view_products') || !Policy::accessible($pid,true)) {
+                $snapshot=json_decode($r['expected_json'],true,512,JSON_THROW_ON_ERROR);
+                $snapshot['_review_reason']='actor_access';
+                self::updateState($id,$r['status'],['status'=>'needs_review','message'=>self::LOST_ACCESS,'expected_json'=>wp_json_encode($snapshot)]);
+                return API::error('needs_review','สิทธิ์ผู้สร้างโปรเปลี่ยน ต้องตรวจสอบ',409);
+            }
             $storedExpected=json_decode($r['expected_json'],true); $expected=array_intersect_key($storedExpected,array_flip(['regular_price','sale_price','sale_dates'])); $original=json_decode($r['original_json'],true); $starting=$r['status']==='pending';
             $nativeEnded=$original; $nativeEnded['sale_price']=''; $nativeEnded['sale_dates']='|';
             if ($starting && $expected!==$original && $expected!==$nativeEnded) { self::update($id,['status'=>'needs_review','message'=>'ข้อมูลราคาเดิมเปลี่ยน ต้องตรวจสอบก่อนเริ่ม']); return API::error('needs_review','ข้อมูลราคาเดิมเปลี่ยน ต้องตรวจสอบ',409); }
@@ -1130,6 +1264,9 @@ final class TemporarySales {
             if ($starting && (int)$r['sale_price'] >= (int)$reference) { self::update($id,['status'=>'needs_review','message'=>'ราคาโปรชั่วคราวไม่ต่ำกว่าราคาที่มีผลก่อนเริ่ม ต้องตรวจสอบ']); return API::error('needs_review','ราคาอ้างอิงเปลี่ยน ต้องตรวจสอบ',409); }
             $effective = Writer::fresh($pid);
             if (!$starting && (!$effective || $effective->get_price('edit') !== $expected['sale_price'])) { self::update($id,['status'=>'needs_review','message'=>'ราคาที่แสดงเปลี่ยนจากโปรชั่วคราว หยุดคืนอัตโนมัติ']); return API::error('needs_review','ราคาที่แสดงเปลี่ยน ต้องตรวจสอบ',409); }
+            if ($takeover && (self::snapshot($effective)!==$expected || $expected['sale_price']!==$r['sale_price'])) {
+                return API::error('field_conflict','ราคาและตารางเปลี่ยนแล้ว ห้ามคืนทับ',409);
+            }
             $target=$starting?['sale_price'=>$r['sale_price'],'sale_dates'=>'|']:array_intersect_key($original,array_flip(['sale_price','sale_dates']));
             $originalEnd=explode('|',$original['sale_dates'])[1];
             $revived=!$starting && ($storedExpected['_revive_expired']??false) && self::hasOriginalSale($original) && $originalEnd!=='' && (int)$originalEnd<=time();
@@ -1137,13 +1274,38 @@ final class TemporarySales {
             if (!$starting && !self::hasOriginalSale($original)) { $target=['sale_price'=>'','sale_dates'=>'|']; }
             if ($revived) { $target['sale_dates']='|'; }
             $op=$starting?$r['start_operation']:$r['end_operation'];
-            $input=['operation_id'=>$op,'field'=>'sale_price','base_value'=>$expected['sale_price'],'base_revision'=>Writer::revision($pid,'sale_price'),'value'=>$target['sale_price'],'acknowledgements'=>['price_change','zero_price','expired_schedule']];
+            $input=['operation_id'=>$op,'field'=>'sale_price','base_value'=>$expected['sale_price'],'base_revision'=>Writer::revision($pid,'sale_price'),'value'=>$target['sale_price'],'acknowledgements'=>['price_change','zero_price','expired_schedule'],'reason'=>$storedExpected['_reason']??''];
             // Exclude hooks for this product only; other product changes still trigger review.
             self::$ownProduct=$pid;
             $result=Writer::transition($pid,$input,['expected'=>$expected,'target'=>$target,'promotion'=>$id,'source'=>$starting?'temporary_start':'temporary_restore',
-                'guard'=>static fn()=> (self::row($id)['status']??'')===$r['status'] && (!$starting || self::reference($original,time())['price']===$reference),
-                'record'=>static function($values)use($id,$starting,$cancel,$r,$reference,$storedExpected,$revived){ self::updateState($id,$r['status'],['status'=>$starting?'active':($cancel?'cancelled':'restored'),'expected_json'=>wp_json_encode(array_merge(array_intersect_key($values,array_flip(['regular_price','sale_price','sale_dates'])),['_reference_price'=>$reference,'_revive_expired'=>(bool)($storedExpected['_revive_expired']??false)])),'message'=>$starting?'โปรชั่วคราวกำลังใช้':($revived?'คืนราคาโปรเดิมและล้างวันหมดอายุแล้ว':($cancel?'ยุติโปรและคืนตารางเดิมแล้ว':'คืนราคาและตารางโปรเดิมแล้ว'))]); }
+                'guard'=>static function()use($lock,$takeover,$pid,$expected,$id,$r,$starting,$original,$reference){
+                    if (!Writer::holdsLock($lock) || (self::row($id)['status']??'')!==$r['status']) { return false; }
+                    if ($takeover) {
+                        $current=Writer::fresh($pid);
+                        return self::canRestore() && $current && $current->get_price('edit')===$expected['sale_price'];
+                    }
+                    return !$starting || self::reference($original,time())['price']===$reference;
+                },
+                'record'=>static function($values)use($id,$starting,$cancel,$r,$reference,$storedExpected,$revived,$takeover){
+                    $snapshot=array_intersect_key($values,array_flip(['regular_price','sale_price','sale_dates']));
+                    $snapshot['_reference_price']=$reference;
+                    $snapshot['_reason']=$storedExpected['_reason']??'';
+                    $snapshot['_revive_expired']=(bool)($storedExpected['_revive_expired']??false);
+                    if ($takeover) { $snapshot['_restored_by']=get_current_user_id(); }
+                    $message=match(true){
+                        $starting=>'โปรชั่วคราวกำลังใช้',
+                        $revived=>'คืนราคาโปรเดิมและล้างวันหมดอายุแล้ว',
+                        $cancel=>'ยุติโปรและคืนตารางเดิมแล้ว',
+                        default=>'คืนราคาและตารางโปรเดิมแล้ว',
+                    };
+                    self::updateState($id,$r['status'],[
+                        'status'=>$starting?'active':($cancel?'cancelled':'restored'),
+                        'expected_json'=>wp_json_encode($snapshot),
+                        'message'=>($takeover?'ผู้ดูแล #'.get_current_user_id().' รับช่วง · ':'').$message,
+                    ]);
+                }
             ]);
+            if ($takeover && is_wp_error($result)) { return $result; }
             if (is_wp_error($result) && Writer::retryableBeforeWrite($result)) {
                 $message = match ($result->get_error_code()) {
                     'cache_https_required' => $result->get_error_message(),

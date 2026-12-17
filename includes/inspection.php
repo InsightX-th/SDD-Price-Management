@@ -86,7 +86,7 @@ final class Inspection {
         $where=$wpdb->prepare('e.product_id=%d',(int)$id);
         if ($field!=='') { $where.=$wpdb->prepare(' AND e.field=%s',$field); }
         if ($before!=='') { $where.=$wpdb->prepare(' AND e.id<%d',(int)$before); }
-        $rows=$wpdb->get_results('SELECT e.id,e.product_id,e.field,e.old_value,e.new_value,e.revision_before,e.revision_after,e.source,e.user_id,e.operation_id,e.request_id,e.reverts_event_id,e.created_at,u.user_login AS actor_login,u.user_email AS actor_email FROM '.Schema::table('events').' e LEFT JOIN '.$wpdb->users.' u ON u.ID=e.user_id WHERE '.$where.' ORDER BY e.id DESC LIMIT '.((int)$size+1),ARRAY_A);
+        $rows=$wpdb->get_results('SELECT e.id,e.product_id,e.field,e.old_value,e.new_value,e.revision_before,e.revision_after,e.source,e.user_id,e.operation_id,e.request_id,e.reverts_event_id,e.reason,e.created_at,(SELECT b.operation_id FROM '.Schema::table('operation_items').' bi JOIN '.Schema::table('operations')." b ON b.operation_id=bi.operation_id WHERE bi.event_id=e.id AND b.kind='bulk' LIMIT 1) AS batch_id".',u.user_login AS actor_login,u.user_email AS actor_email FROM '.Schema::table('events').' e LEFT JOIN '.$wpdb->users.' u ON u.ID=e.user_id WHERE '.$where.' ORDER BY e.id DESC LIMIT '.((int)$size+1),ARRAY_A);
         if ($wpdb->last_error) { return API::error('audit_unavailable','อ่านประวัติไม่สำเร็จ กรุณาลองใหม่',503); }
         $more=count($rows)>(int)$size;$rows=array_slice($rows,0,(int)$size);
         $items=array_map(static function(array $row):array {

@@ -3,7 +3,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
 const path=require('node:path');
-const source=fs.readFileSync(path.join(__dirname,'../assets/app.js'),'utf8').replace("wp.element.createRoot(document.getElementById('sdd-root')).render(h(App));","globalThis.ui={Setup,CatalogBrandFilter,ImportPriceSummary,priceChange,MobileProductPrices,importPriceLimit,displayDate,csvRowValues,csvRowIdentity,csvDraftDirty,mergeCsvDrafts,CatalogTabs,CatalogPromotionTiming,PromotionImportReadyRow,App,calendarWeeks,CalendarMonth,DashboardTasks,Dashboard,PromotionCalendar,PromotionImport,PromotionDuplicateChoice,restorationSummary,promotionDraftError,RestorationCard,collectPendingDrafts,readWorkspaceLocation,workspaceQuery,Confirmation,DirectProduct,cacheUpdateText,CacheQueueSummary,CacheSettings};");
+const source=fs.readFileSync(path.join(__dirname,'../assets/app.js'),'utf8').replace("wp.element.createRoot(document.getElementById('sdd-root')).render(h(App));","globalThis.ui={Setup,CatalogBrandFilter,ImportPriceSummary,priceChange,priceWarning,MobileProductPrices,importPriceLimit,displayDate,csvRowValues,csvRowIdentity,csvDraftDirty,mergeCsvDrafts,CatalogTabs,CatalogPromotionTiming,PromotionImportReadyRow,App,calendarWeeks,CalendarMonth,DashboardTasks,Dashboard,PromotionCalendar,PromotionImport,PromotionDuplicateChoice,restorationSummary,promotionDraftError,RestorationCard,collectPendingDrafts,readWorkspaceLocation,workspaceQuery,Confirmation,PromotionConfirmation,DirectProduct,cacheUpdateText,CacheQueueSummary,CacheSettings};");
 function setup(states=[],config={}){let index=0;const h=(type,props,...children)=>({type,props:props||{},children:children.flat(Infinity)});const ctx=vm.createContext({wp:{element:{createElement:h,useState:v=>[index<states.length?states[index++]:typeof v==='function'?v():v,()=>{}],useEffect:()=>{},useRef:v=>({current:v}),Fragment:'fragment'}},window:{SDD_CONFIG:{timezone:'Asia/Bangkok',...config}},crypto:{randomUUID:()=> 'test-id'},Intl,Date,URLSearchParams,Map,Set,BigInt});vm.runInContext(source,ctx);return ctx.ui;}
 const epoch=date=>Date.parse(date+'T12:00:00+07:00')/1000;
 const item=(id,start,end)=>({promotion_id:id,id,name:'Product '+id,status:'active',price:'8000',starts_at:epoch(start),ends_at:epoch(end)});
@@ -253,4 +253,46 @@ test('promo draft catches the first invalid field before asking for confirmation
  assert.equal(promotionDraftError({...valid,start:''},'70000','2026-11-19T11:00')[0],'start');
  assert.match(promotionDraftError(valid,'70000','2026-11-19T12:00')[1],/สิ้นสุดแล้ว/);
  assert.match(promotionDraftError({...valid,end:valid.start},'70000','2026-11-19T10:00')[1],/หลังเวลาเริ่ม/);
+});
+
+test('price warnings use exact thresholds, sale fallback and a separate zero confirmation',()=>{
+ const {priceWarning}=setup();
+ assert.equal(priceWarning('10000','5001'),null);
+ assert.equal(priceWarning('10000','5000').percent,50);
+ assert.equal(priceWarning('10000','4999').after,'4999');
+ assert.equal(priceWarning('10000','15000').before,'10000');
+ assert.equal(priceWarning('','4000','10000').before,'10000');
+ assert.equal(priceWarning('4000','','10000').after,'10000');
+ assert.equal(priceWarning('10000','0'),null);
+ assert.equal(priceWarning('999999999999999','500000000000000'),null);
+ assert.equal(setup([],{warningPercent:30}).priceWarning('100','70').percent,30);
+});
+test('extra confirmation requires checking the reviewed prices',()=>{
+ for(const checked of [false,true]){
+  const dialog=setup([checked]).Confirmation({request:{verifyPrices:true,text:'10,000 → 1,000'},onDone:()=>{}});
+  assert.equal(nodes(dialog).find(n=>n.props.className==='sdd-primary').props.disabled,!checked);
+ }
+});
+test('manual promotion scan is visible only to site administrators',()=>{
+ for(const canAdminister of [true,false]){
+  const tree=setup(['24','30',data,'',false],{canAdminister}).Dashboard({});
+  assert.equal(text(tree).includes('ตรวจสอบงานค้างตอนนี้'),canAdminister);
+ }
+});
+
+test('promotion confirmation shows prices in timeline order and distinguishes reviving the original sale',()=>{
+ const {PromotionConfirmation}=setup();
+ const plan={name:'JBL EON715',price:'24900',start:'2026-12-18T09:00',end:'2026-12-20T23:59',now:'2026-12-16T09:00',
+  baseline:{regular_price:'29900',sale_price:'27900',sale_dates:'|'+epoch('2026-12-19')}};
+ const scheduled=PromotionConfirmation({plan});
+ const stages=nodes(scheduled).filter(n=>n.type==='li').map(text);
+ assert.match(stages[0],/ก่อนเริ่ม.*27,900.*18 ธ.ค. 2569.*09:00/);
+ assert.match(stages[1],/ระหว่างโปร.*24,900.*20 ธ.ค. 2569.*23:59/);
+ assert.match(stages[2],/หลังจบตามแผน.*29,900/);
+ const immediate=text(PromotionConfirmation({plan:{...plan,now:plan.end,revive:true,bundle:true,itemPricing:true}}));
+ assert.match(immediate,/ราคาปัจจุบัน.*เริ่มหลังยืนยัน/);
+ assert.match(immediate,/หลังจบตามแผน.*27,900/);
+ assert.match(immediate,/ราคาฐานของชุด/);
+ assert.match(immediate,/ล้างวันเริ่ม–จบเดิม/);
+ assert.match(immediate,/ยอดขายอาจรวมราคาสินค้าในชุด/);
 });

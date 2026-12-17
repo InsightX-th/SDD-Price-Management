@@ -92,14 +92,17 @@ final class Writer {
         return self::run($id, $input, $bundle);
     }
     public static function salePlan(int $id, mixed $in, ?callable $guard = null, ?string $batchLock = null): array|\WP_Error {
-        if (!is_array($in) || array_diff(array_keys($in), ['operation_id','price','dates','baseline','base_revisions','confirmed','zero_ack']) || !is_string($in['operation_id'] ?? null) || !Policy::integer($in['price'] ?? null, true) || !is_string($in['dates'] ?? null) || strlen($in['dates']) > 64 || ($in['confirmed'] ?? false) !== true || !is_array($in['baseline'] ?? null) || !is_array($in['base_revisions'] ?? null)) { return API::error('invalid_input', 'ข้อมูลแผนโปรไม่ครบหรือยังไม่ยืนยัน', 400); }
+        if (!is_array($in) || array_diff(array_keys($in), ['operation_id','price','dates','baseline','base_revisions','confirmed','zero_ack','large_change','reason']) || !is_string($in['operation_id'] ?? null) || !Policy::integer($in['price'] ?? null, true) || !is_string($in['dates'] ?? null) || strlen($in['dates']) > 64 || ($in['confirmed'] ?? false) !== true || !is_array($in['baseline'] ?? null) || !is_array($in['base_revisions'] ?? null)) { return API::error('invalid_input', 'ข้อมูลแผนโปรไม่ครบหรือยังไม่ยืนยัน', 400); }
         $fields = ['regular_price','sale_price','sale_dates'];
         if (array_keys($in['baseline']) !== $fields || array_keys($in['base_revisions']) !== $fields) { return API::error('invalid_input','รูปแบบ baseline ไม่ถูกต้อง',400); }
         foreach ($fields as $f) { if (!is_string($in['baseline'][$f]) || strlen($in['baseline'][$f]) > 64 || !is_string($in['base_revisions'][$f]) || !preg_match('/^(0|[1-9][0-9]{0,17})$/D',$in['base_revisions'][$f])) { return API::error('invalid_input','ข้อมูล revision ไม่ถูกต้อง',400); } }
         if ($in['price'] === '0' && ($in['zero_ack'] ?? false) !== true) { return API::error('confirmation_required','ยืนยันราคาศูนย์ก่อนบันทึก',400); }
+        if ($batchLock===null && ($in['large_change']??false)!==true && Policy::priceWarning($in['baseline']['sale_price'],$in['price'],$in['baseline']['regular_price'])) {
+            return Policy::warningError();
+        }
         $dates=Policy::normalizeDates($in['dates']); if (is_wp_error($dates)) { return $dates; }
         if ($dates !== '|' && $in['price'] === '') { return API::error('price_relation','กำหนดราคาโปรก่อนตั้งเวลา',400); }
-        return self::run($id, ['operation_id'=>$in['operation_id'],'field'=>'sale_price','value'=>$in['price'],'base_value'=>$in['baseline']['sale_price'],'base_revision'=>$in['base_revisions']['sale_price'],'acknowledgements'=>['price_change','zero_price','expired_schedule']], ['expected'=>$in['baseline'],'revisions'=>$in['base_revisions'],'target'=>['sale_price'=>$in['price'],'sale_dates'=>$dates],'promotion'=>'native_sale_plan','source'=>'native_sale_plan','kind'=>'native_sale_plan','batch_lock'=>$batchLock,'guard'=>$guard ?? static fn()=>true,'record'=>static function(array $values):void{}]);
+        return self::run($id, ['operation_id'=>$in['operation_id'],'field'=>'sale_price','value'=>$in['price'],'base_value'=>$in['baseline']['sale_price'],'base_revision'=>$in['base_revisions']['sale_price'],'acknowledgements'=>['price_change','zero_price','expired_schedule'],'reason'=>$in['reason']??''], ['expected'=>$in['baseline'],'revisions'=>$in['base_revisions'],'target'=>['sale_price'=>$in['price'],'sale_dates'=>$dates],'promotion'=>'native_sale_plan','source'=>'native_sale_plan','kind'=>'native_sale_plan','batch_lock'=>$batchLock,'guard'=>$guard ?? static fn()=>true,'record'=>static function(array $values):void{}]);
     }
     private static function run(int $id, array $input, ?array $bundle): array|\WP_Error {
         global $wpdb;
@@ -116,6 +119,8 @@ final class Writer {
         if ($bundle) { $identity[] = [$bundle['expected'], $bundle['target'], $bundle['promotion'], $bundle['source']]; }
         if (isset($bundle['revisions'])) { $identity[] = $bundle['revisions']; }
         if (isset($bundle['reverts_event_id'])) { $identity[] = $bundle['reverts_event_id']; }
+        $reason=$input['reason']??'';
+        if ($reason!=='') { $identity[]=['reason'=>$reason]; }
         $hash = hash('sha256', wp_json_encode($identity));
         $locks = []; $transaction = false; $commitAttempted = false; $item = null;
         $ops = Schema::table('operations'); $items = Schema::table('operation_items'); $states = Schema::table('field_state'); $events = Schema::table('events');
@@ -167,7 +172,7 @@ final class Writer {
             if (!empty($flags['write_stop'])) {
                 return API::error('write_unavailable','ผู้ดูแลพักการบันทึก งานนี้ยังไม่ได้เริ่มเขียน',503,['retryable_before_write'=>true]);
             }
-            self::insert($ops, ['operation_id' => $op, 'actor_id' => $actor, 'kind' => $bundle ? ($bundle['kind'] ?? 'temporary_sale') : 'inline', 'payload_hash' => $hash, 'status' => 'running', 'created_at' => $now, 'updated_at' => $now]);
+            self::insert($ops, ['operation_id' => $op, 'actor_id' => $actor, 'kind' => $bundle ? ($bundle['kind'] ?? 'temporary_sale') : 'inline', 'payload_hash' => $hash, 'reason'=>$reason!==''?$reason:null, 'status' => 'running', 'created_at' => $now, 'updated_at' => $now]);
             self::insert($items, ['item_id' => $item, 'operation_id' => $op, 'product_id' => $id, 'field' => $field, 'base_value' => $input['base_value'], 'base_revision' => $input['base_revision'], 'target_value' => $input['value'], 'status' => 'processing', 'created_at' => $now, 'updated_at' => $now]);
             self::requireOriginalConnection();
             self::sql('COMMIT'); $transaction = false;
@@ -210,6 +215,11 @@ final class Writer {
                 }
                 $temporary = in_array($bundle['source']??null,['temporary_start','temporary_restore'],true);
                 $valid = Policy::validate($validationProduct, $field, $input['value'], $acks,$temporary||$bundleBaseEdit);
+                if (!$bundle && !is_wp_error($valid) && in_array($field,['regular_price','sale_price'],true)
+                    && !in_array('large_change',$acks,true)
+                    && Policy::priceWarning($values[$field],$input['value'],$field==='sale_price'?$values['regular_price']:'')) {
+                    $valid=Policy::warningError();
+                }
                 if ($bundle && !is_wp_error($valid)) {
                     $dates = Policy::normalizeDates($bundle['target']['sale_dates']);
                     if (is_wp_error($dates) || $dates !== $bundle['target']['sale_dates']) { $valid = API::error('invalid_dates', 'ตารางโปรไม่ถูกต้อง', 400); }
@@ -237,7 +247,7 @@ final class Writer {
                         foreach ($targets as $targetField => $targetValue) {
                             if ($values[$targetField] === $targetValue) { continue; }
                             $before = self::revision($id, $targetField);
-                            self::insert($events, ['product_id' => $id, 'field' => $targetField, 'old_value' => $values[$targetField], 'new_value' => $targetValue, 'revision_before' => $before, 'revision_after' => (int)$before + 1, 'source' => $bundle['source'] ?? 'inline', 'reverts_event_id' => $bundle['reverts_event_id'] ?? null, 'user_id' => $actor, 'operation_id' => $op, 'item_id' => $item, 'request_id' => API::requestId(), 'created_at' => $now]);
+                            self::insert($events, ['product_id' => $id, 'field' => $targetField, 'old_value' => $values[$targetField], 'new_value' => $targetValue, 'revision_before' => $before, 'revision_after' => (int)$before + 1, 'source' => $bundle['source'] ?? 'inline', 'reverts_event_id' => $bundle['reverts_event_id'] ?? null, 'reason'=>$reason!==''?$reason:null, 'user_id' => $actor, 'operation_id' => $op, 'item_id' => $item, 'request_id' => API::requestId(), 'created_at' => $now]);
                             $event = (string)$wpdb->insert_id;
                             self::update($states, ['revision' => (int)$before + 1, 'last_known_value' => $targetValue, 'last_event_id' => $event, 'updated_at' => $now], ['product_id' => $id, 'field' => $targetField]);
                         }

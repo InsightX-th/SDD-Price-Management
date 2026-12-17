@@ -17,16 +17,16 @@ final class Retention {
     public static function schedule():void { if(!wp_next_scheduled('sdd_business_retention')){wp_schedule_event(time()+300,'daily','sdd_business_retention');} }
 
     private static function operationBatch(string $cutoff):int {
-        global $wpdb;$ops=Schema::table('operations');$items=Schema::table('operation_items');$started=false;
+        global $wpdb;$ops=Schema::table('operations');$items=Schema::table('operation_items');$sales=Schema::table('temporary_sales');$started=false;
         try{
             if($wpdb->query('START TRANSACTION')===false){return 0;}$started=true;
-            $ids=$wpdb->get_col($wpdb->prepare("SELECT o.operation_id FROM $ops o WHERE o.status IN ('completed','completed_with_errors') AND o.updated_at<%s AND NOT EXISTS (SELECT 1 FROM $items i WHERE i.operation_id=o.operation_id AND i.status IN ('pending','processing','unknown')) ".CachePurge::protectsOperation()." ORDER BY o.updated_at,o.operation_id LIMIT ".self::OPERATION_BATCH.' FOR UPDATE',$cutoff));
+            $ids=$wpdb->get_col($wpdb->prepare("SELECT o.operation_id FROM $ops o WHERE (o.status IN ('completed','completed_with_errors','stopped') OR (o.kind IN ('bulk','rollback','bulk_temp_price') AND o.status IN ('preview','expired','running') AND o.expires_at<%s )) AND o.updated_at<%s AND NOT EXISTS (SELECT 1 FROM $sales t WHERE t.status IN ('pending','active','needs_review') AND o.operation_id IN (t.id,t.start_operation,t.end_operation)) AND NOT EXISTS (SELECT 1 FROM $items i WHERE i.operation_id=o.operation_id AND (i.status IN ('processing','unknown') OR (i.status='pending' AND o.status IN ('completed','completed_with_errors','stopped')))) ".CachePurge::protectsOperation()." ORDER BY o.updated_at,o.operation_id LIMIT ".self::OPERATION_BATCH.' FOR UPDATE',$cutoff,$cutoff));
             if($wpdb->last_error){throw new \RuntimeException();}
             if(!$ids){$wpdb->query('COMMIT');return 0;}
             $ids=array_values(array_filter(array_map('strval',$ids),static fn($id)=>preg_match('/^[a-f0-9-]{36}$/D',$id)===1));
             if(!$ids){$wpdb->query('COMMIT');return 0;}
             $marks=implode(',',array_fill(0,count($ids),'%s'));
-            if($wpdb->query($wpdb->prepare("DELETE FROM $items WHERE operation_id IN ($marks)",...$ids))===false||$wpdb->query($wpdb->prepare("DELETE FROM $ops WHERE operation_id IN ($marks) AND status IN ('completed','completed_with_errors')",...$ids))===false){throw new \RuntimeException();}
+            if($wpdb->query($wpdb->prepare("DELETE FROM $items WHERE operation_id IN ($marks)",...$ids))===false||$wpdb->query($wpdb->prepare("DELETE FROM $ops WHERE operation_id IN ($marks) ",...$ids))===false){throw new \RuntimeException();}
             if($wpdb->query('COMMIT')===false){throw new \RuntimeException();}$started=false;return count($ids);
         }catch(\Throwable){if($started){$wpdb->query('ROLLBACK');}API::log('schema_failure');return 0;}
     }

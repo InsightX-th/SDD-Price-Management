@@ -32,6 +32,29 @@ final class Policy {
     public static function integer(mixed $value, bool $empty = false): bool {
         return is_string($value) && (($empty && $value === '') || preg_match('/^(0|[1-9][0-9]{0,14})$/D', $value) === 1);
     }
+    public static function changeReason(mixed $value): string|\WP_Error {
+        if (!is_string($value) || !preg_match('//u',$value) || mb_strlen($value)>300 || preg_match('/[\x00-\x1F\x7F]/',$value)) {
+            return API::error('invalid_reason','เหตุผลต้องเป็นข้อความบรรทัดเดียวไม่เกิน 300 ตัวอักษร',400);
+        }
+        return trim($value);
+    }
+    public static function warningPercent(): int {
+        return max(1,min(100,(int)(self::settings()['warning_percent']??50)));
+    }
+
+    /** Compare integer baht before rounding. An empty sale falls back to regular price. */
+    public static function priceWarning(string $before,string $after,string $regular=''): ?array {
+        if ($before===$after || $after==='0') { return null; } // Zero already requires its own confirmation.
+        if ($before==='') { $before=$regular; }
+        if ($after==='') { $after=$regular; }
+        if (!self::integer($before) || !self::integer($after) || $before===$after) { return null; }
+        $percent=self::warningPercent();
+        return abs((int)$after-(int)$before)*100 >= (int)$before*$percent
+            ? compact('before','after','percent') : null;
+    }
+    public static function warningError(): \WP_Error {
+        return API::error('confirmation_required','ราคาเปลี่ยนถึงเกณฑ์เตือน กรุณาโหลดข้อมูลล่าสุดและยืนยันส่วนต่างอีกครั้ง',400);
+    }
     public static function configured(): bool { return (self::settings()['confirmation_mode'] ?? '') === 'always'; }
     public static function enableReasons(?bool $configured = null): array {
         $reasons = [];
