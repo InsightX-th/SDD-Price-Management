@@ -139,28 +139,51 @@ final class Bulk {
         return $op;
     }
     public static function isBatch(string $id): bool { global $wpdb;return in_array($wpdb->get_var($wpdb->prepare('SELECT kind FROM '.Schema::table('operations').' WHERE operation_id=%s',$id)),['bulk','rollback','bulk_temp_price'],true); }
-    private static function resolved(array $row,array $meta): array {
-        global $wpdb;$result=$row['canonical_result_json']?json_decode($row['canonical_result_json'],true):null;$status=$row['status'];
+    private static function resolved(array $row,array $meta, array $children): array {
+        $result=$row['canonical_result_json']?json_decode($row['canonical_result_json'],true):null;$status=$row['status'];
         if (in_array($status,['processing','unknown'],true)) {
-            $child=$wpdb->get_row($wpdb->prepare('SELECT i.canonical_result_json FROM '.Schema::table('operation_items').' i JOIN '.Schema::table('operations').' o ON o.operation_id=i.operation_id WHERE o.operation_id=%s AND o.actor_id=%d AND i.product_id=%d',$meta['child_operation'],get_current_user_id(),$row['product_id']),ARRAY_A);
+            $child=$children[$meta['child_operation'].':'.$row['product_id']]??null;
             $result=$child&&$child['canonical_result_json']?json_decode($child['canonical_result_json'],true):null;
             $status=$result?(isset($result['code'])?($result['code']==='field_conflict'?'conflict':'failed'):'succeeded'):'unknown';
         }
         return ['status'=>$status,'result'=>$result];
     }
+    private static function storedItems(string $id): array|\WP_Error {
+        global $wpdb;
+        $rows=$wpdb->get_results($wpdb->prepare('SELECT * FROM '.Schema::table('operation_items').' WHERE operation_id=%s',$id),ARRAY_A);
+        return $wpdb->last_error?API::error('status_unavailable','ตรวจรายการในชุดไม่ได้',503):array_column($rows,null,'item_id');
+    }
+    private static function priceWarning(array $item): ?array {
+        return Policy::priceWarning($item['before'],$item['after'],$item['field']==='sale_price'?$item['snapshot']['regular_price']:'');
+    }
     public static function status(string $id): array|\WP_Error {
         global $wpdb;$op=self::owned($id);if (is_wp_error($op)) { return $op; }$preview=json_decode($op['preview_json'],true);$items=[];$counts=[];
+        $stored=self::storedItems($id);
+        if (is_wp_error($stored)) { return $stored; }
+        $childIds=[];
         foreach($preview['items'] as $meta) {
-            $r=$wpdb->get_row($wpdb->prepare('SELECT * FROM '.Schema::table('operation_items').' WHERE item_id=%s AND operation_id=%s',$meta['item_id'],$id),ARRAY_A);if (!$r) { return API::error('preview_corrupt','รายการตัวอย่างไม่ครบ',409); }
-            $resolved=self::resolved($r,$meta);$counts[$resolved['status']]=($counts[$resolved['status']]??0)+1;
+            if (in_array($stored[$meta['item_id']]['status']??null,['processing','unknown'],true)) { $childIds[]=$meta['child_operation']; }
+        }
+        $children=[];
+        if ($childIds) {
+            $marks=implode(',',array_fill(0,count($childIds),'%s'));
+            $rows=$wpdb->get_results($wpdb->prepare('SELECT o.operation_id,i.product_id,i.canonical_result_json FROM '.Schema::table('operation_items').' i JOIN '.Schema::table('operations')." o ON o.operation_id=i.operation_id WHERE o.actor_id=%d AND o.operation_id IN ($marks)",get_current_user_id(),...$childIds),ARRAY_A);
+            if ($wpdb->last_error) { return API::error('status_unavailable','ตรวจผลชุดคำสั่งไม่ได้',503); }
+            foreach($rows as $row) { $children[$row['operation_id'].':'.$row['product_id']]=$row; }
+        }
+        foreach($preview['items'] as $meta) {
+            $r=$stored[$meta['item_id']]??null;
+            if (!$r) { return API::error('preview_corrupt','รายการตัวอย่างไม่ครบ',409); }
+            $resolved=self::resolved($r,$meta,$children);$counts[$resolved['status']]=($counts[$resolved['status']]??0)+1;
             $items[]=array_diff_key($meta,array_flip(['snapshot','revisions','child_operation','reverts_event_id','plan_fingerprint']))+$resolved;
+            if ($resolved['status']==='pending') { $items[count($items)-1]['price_warning']=self::priceWarning($meta); }
             // Stored status takes precedence over immutable preview status.
             $items[count($items)-1]['status']=$resolved['status'];
             if ($resolved['status']==='unknown') { $items[count($items)-1]['child_operation_id']=$meta['child_operation']; }
         }
         $pending=$counts['pending']??0;$unknown=$counts['unknown']??0;$expired=strtotime($op['expires_at'].' UTC')<=time();
         $status=$op['status']==='stopped'||!empty($counts['stopped'])?'stopped':($unknown?'needs_reconciliation':($pending?($expired?'expired':($op['status']==='preview'?'preview':'running')):(($counts['failed']??0)+($counts['conflict']??0)>0?'completed_with_errors':'completed')));
-        return ['operation_id'=>$id,'kind'=>$op['kind'],'payload_hash'=>$op['payload_hash'],'expires_at'=>str_replace(' ','T',$op['expires_at']).'Z','status'=>$status,'progress'=>$counts,'pending'=>$pending,'unknown'=>$unknown,'items'=>$items,'params'=>$preview['params'],'cache_updates'=>CachePurge::operationSummary(array_column($preview['items'],'child_operation'))];
+        return ['operation_id'=>$id,'kind'=>$op['kind'],'reason'=>$op['reason']??null,'payload_hash'=>$op['payload_hash'],'expires_at'=>str_replace(' ','T',$op['expires_at']).'Z','status'=>$status,'progress'=>$counts,'pending'=>$pending,'unknown'=>$unknown,'items'=>$items,'params'=>$preview['params'],'cache_updates'=>CachePurge::operationSummary(array_column($preview['items'],'child_operation'))];
     }
     public static function stop(string $id,mixed $input): array|\WP_Error {
         $op=self::owned($id);
@@ -195,7 +218,9 @@ final class Bulk {
     public static function execute(string $id,mixed $in): array|\WP_Error {
         global $wpdb;$op=self::owned($id);if (is_wp_error($op)) { return $op; }
         if (is_wp_error($a=self::access($op['kind']))) { return $a; }
-        if (!is_array($in) || count($in)!==2 || array_diff(array_keys($in),['confirmation_hash','acknowledgements']) || !is_string($in['confirmation_hash']??null) || !hash_equals($op['payload_hash'],$in['confirmation_hash']) || !is_array($in['acknowledgements']??null) || !array_is_list($in['acknowledgements']) || count($in['acknowledgements'])>2 || count(array_filter($in['acknowledgements'],'is_string'))!==count($in['acknowledgements']) || array_diff($in['acknowledgements'],['price_change','zero_price']) || !in_array('price_change',$in['acknowledgements'],true)) { return API::error('confirmation_required','ยืนยันตัวอย่างเดิมให้ครบ ห้ามเปลี่ยนราคาหลังดูตัวอย่าง',400); }
+        if (!is_array($in) || array_diff(array_keys($in),['confirmation_hash','acknowledgements','reason']) || !is_string($in['confirmation_hash']??null) || !hash_equals($op['payload_hash'],$in['confirmation_hash']) || !is_array($in['acknowledgements']??null) || !array_is_list($in['acknowledgements']) || count($in['acknowledgements'])>3 || count(array_filter($in['acknowledgements'],'is_string'))!==count($in['acknowledgements']) || array_diff($in['acknowledgements'],['price_change','zero_price','large_change']) || !in_array('price_change',$in['acknowledgements'],true)) { return API::error('confirmation_required','ยืนยันตัวอย่างเดิมให้ครบ ห้ามเปลี่ยนราคาหลังดูตัวอย่าง',400); }
+        $reason=Policy::changeReason($in['reason']??'');
+        if (is_wp_error($reason)) { return $reason; }
         $preview=json_decode($op['preview_json'],true);
         foreach($preview['items'] as $r) { if ($r['status']==='pending'&&$r['after']==='0'&&!in_array('zero_price',$in['acknowledgements'],true)) { return API::error('confirmation_required','ต้องยืนยันราคา 0 โดยเฉพาะ',400); } }
         $lock=self::batchLock($id);
@@ -203,9 +228,19 @@ final class Bulk {
         $errors=$wpdb->suppress_errors(true);
         try {
             $observed=self::status($id);if (is_wp_error($observed)) { return $observed; } if ($observed['status']==='stopped'||$observed['unknown']>0) { return $observed; }
+            foreach ($observed['items'] as $item) {
+                if (!empty($item['price_warning']) && !in_array('large_change',$in['acknowledgements'],true)) { return Policy::warningError(); }
+            }
+            $ops=Schema::table('operations');
+            $recorded=$wpdb->get_var($wpdb->prepare("SELECT reason FROM $ops WHERE operation_id=%s",$id));
+            if ($wpdb->last_error) { return API::error('status_unavailable','อ่านเหตุผลชุดเดิมไม่ได้',503); }
+            if ($recorded===null) {
+                if ($wpdb->query($wpdb->prepare("UPDATE $ops SET reason=CONVERT(UNHEX(%s) USING utf8mb4) WHERE operation_id=%s AND reason IS NULL AND IS_USED_LOCK(%s)=CONNECTION_ID()",bin2hex($reason),$id,$lock))!==1) { throw new \RuntimeException('Unable to save batch reason.'); }
+            } else { $reason=$recorded; }
+            $stored=self::storedItems($id);if (is_wp_error($stored)) { return $stored; }
             $started=microtime(true);$processed=0;
             foreach($preview['items'] as $meta) {
-                $item=$wpdb->get_row($wpdb->prepare('SELECT * FROM '.Schema::table('operation_items').' WHERE item_id=%s',$meta['item_id']),ARRAY_A);
+                $item=$stored[$meta['item_id']]??null;
                 if (!$item) { throw new \RuntimeException(); }
                 if ($item['status']!=='pending') { continue; }
                 if (is_wp_error($a=self::access($op['kind']))) { return $a; }
@@ -222,8 +257,8 @@ final class Bulk {
                     if ($kind==='rollback') { global $wpdb;$e=$wpdb->get_row($wpdb->prepare('SELECT new_value,revision_after FROM '.Schema::table('events').' WHERE id=%d',(int)$meta['reverts_event_id']),ARRAY_A);return $e&&$e['new_value']===$meta['before']&&(string)$e['revision_after']===$meta['revisions'][$field]?true:API::error('field_conflict','เหตุการณ์เปลี่ยน ต้องตรวจสอบ',409); }
                     return true;
                 };
-                $result=$kind==='bulk_temp_price'?TemporarySales::writePriceEdit($meta,$in['acknowledgements'],$lock):
-                    Writer::transition($pid,['operation_id'=>$meta['child_operation'],'field'=>$field,'value'=>$meta['after'],'base_value'=>$meta['before'],'base_revision'=>$meta['revisions'][$field],'acknowledgements'=>$in['acknowledgements']],['expected'=>$meta['snapshot'],'revisions'=>$meta['revisions'],'target'=>[$field=>$meta['after'],'sale_dates'=>$meta['snapshot']['sale_dates']],'promotion'=>'bulk:'.$id,'source'=>$kind==='rollback'?'rollback':'bulk_action','kind'=>'bulk_item','batch_lock'=>$lock,'reverts_event_id'=>$meta['reverts_event_id'],'guard'=>$guard,'record'=>static function(array $values):void{}]);
+                $result=$kind==='bulk_temp_price'?TemporarySales::writePriceEdit($meta,$in['acknowledgements'],$lock,$reason):
+                    Writer::transition($pid,['operation_id'=>$meta['child_operation'],'field'=>$field,'value'=>$meta['after'],'base_value'=>$meta['before'],'base_revision'=>$meta['revisions'][$field],'acknowledgements'=>$in['acknowledgements'],'reason'=>$reason],['expected'=>$meta['snapshot'],'revisions'=>$meta['revisions'],'target'=>[$field=>$meta['after'],'sale_dates'=>$meta['snapshot']['sale_dates']],'promotion'=>'bulk:'.$id,'source'=>$kind==='rollback'?'rollback':'bulk_action','kind'=>'bulk_item','batch_lock'=>$lock,'reverts_event_id'=>$meta['reverts_event_id'],'guard'=>$guard,'record'=>static function(array $values):void{}]);
                 if (!Writer::holdsLock($lock)) { throw new \RuntimeException('Batch lock lost.'); }
                 if (is_wp_error($result) && Writer::retryableBeforeWrite($result)) {
                     if ($wpdb->query($wpdb->prepare("UPDATE $items SET status='pending',updated_at=%s
@@ -250,6 +285,47 @@ final class Bulk {
             return $status;
         } catch(\Throwable $e) { API::log('writer_failure');return API::error('operation_unknown','ตรวจผลชุดคำสั่งก่อนดำเนินการต่อ',409,['operation_id'=>$id]); }
         finally { $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)',$lock));$wpdb->suppress_errors($errors); }
+    }
+    public static function rollbackBatch(string $id,mixed $input): array|\WP_Error {
+        if (is_wp_error($access=self::access('rollback'))) { return $access; }
+        if (!self::uuid($id) || $input!==[]) { return API::error('invalid_input','ระบุชุดราคาเดิม',400); }
+        global $wpdb;
+        $op=$wpdb->get_row($wpdb->prepare('SELECT * FROM '.Schema::table('operations')." WHERE operation_id=%s AND kind='bulk'",$id),ARRAY_A);
+        if (!$op || (!in_array($op['status'],['completed','completed_with_errors','stopped','expired'],true) && strtotime($op['expires_at'].' UTC')>time())) { return API::error('not_found','ไม่พบชุดราคาเดิมที่สิ้นสุดแล้ว',404); }
+        $preview=json_decode($op['preview_json'],true);
+        if (!is_array($preview) || !hash_equals($op['payload_hash'],hash('sha256',wp_json_encode($preview)))) { return API::error('preview_corrupt','ข้อมูลชุดเดิมไม่ครบ',409); }
+        $stored=self::storedItems($id);
+        if (is_wp_error($stored)) { return $stored; }
+        foreach ($preview['items'] as $meta) {
+            if (!Policy::accessible((int)$meta['product_id'],true)) { return API::error('forbidden','ไม่มีสิทธิ์แก้สินค้าบางรายการในชุด',403); }
+            if (in_array($stored[$meta['item_id']]['status']??'unknown',['processing','unknown'],true)) { return API::error('operation_unknown','ตรวจผลชุดเดิมก่อนย้อนราคา',409); }
+        }
+        $childIds=array_column($preview['items'],'child_operation');
+        if (!$childIds) { return API::error('not_found','ไม่พบรายการในชุดเดิม',404); }
+        $marks=implode(',',array_fill(0,count($childIds),'%s'));
+        $eventTable=Schema::table('events');
+        $events=$wpdb->get_results($wpdb->prepare("SELECT e.*, EXISTS (
+            SELECT 1 FROM $eventTable later WHERE later.product_id=e.product_id AND later.id>e.id
+            AND later.field IN ('regular_price','sale_price','sale_dates')
+        ) AS changed_since FROM $eventTable e WHERE e.operation_id IN ($marks) AND e.source='bulk_action'
+            AND e.field IN ('regular_price','sale_price') ORDER BY e.id",...$childIds),ARRAY_A);
+        if ($wpdb->last_error) { return API::error('status_unavailable','อ่านเหตุการณ์ชุดเดิมไม่ได้',503); }
+        $rows=[];
+        foreach ($events as $event) {
+            $pid=(int)$event['product_id'];$field=$event['field'];
+            if (!Policy::accessible($pid,true)) { return API::error('forbidden','ไม่มีสิทธิ์แก้สินค้าในชุด',403); }
+            $p=Writer::fresh($pid);
+            if (!$p) { return API::error('not_found','ไม่พบสินค้าในชุดเดิม',404); }
+            $current=Policy::values($p)[$field];
+            $valid=(bool)$event['changed_since'] || $current!==$event['new_value'] || Writer::revision($pid,$field)!==(string)$event['revision_after']
+                ? API::error('field_conflict','ราคาเปลี่ยนหลังชุดเดิม ข้ามรายการนี้',409) : self::check($p,$field);
+            if (!is_wp_error($valid)) { $valid=Policy::validate($p,$field,$event['old_value'],['price_change','zero_price']); }
+            $item=self::item($p,$field,$event['old_value'],$valid,$current);
+            $item['reverts_event_id']=(string)$event['id'];
+            $rows[]=$item;
+        }
+        if (!$rows) { return API::error('not_found','ไม่มีเหตุการณ์ราคาที่บันทึกสำเร็จในชุดเดิม',404); }
+        return self::store('rollback',['batch_id'=>$id],$rows);
     }
     public static function rollbackPreview(string $eventId,mixed $in): array|\WP_Error {
         global $wpdb;if (is_wp_error($a=self::access('rollback'))) { return $a; }

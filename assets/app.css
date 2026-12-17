@@ -62,6 +62,106 @@ body.toplevel_page_sdd-stock-price #wpbody-content{padding:0}
 .sdd-confirmation h2{font-size:18px;margin:0 0 14px}
 .sdd-confirmation p{white-space:pre-line;overflow-wrap:anywhere}
 .sdd-confirmation .sdd-plan-actions{justify-content:flex-end}
+.sdd-confirmation.sdd-promotion-confirmation {
+  box-sizing:border-box;
+  max-width:520px;
+  padding:0;
+  overflow:hidden;
+  border-radius:12px;
+}
+.sdd-promotion-confirmation[open] {
+  display:grid;
+  grid-template-rows:auto minmax(0,1fr) auto;
+}
+.sdd-promotion-confirmation h2 {
+  margin:0;
+  padding:18px 22px;
+  border-bottom:1px solid #dcdcde;
+  line-height:1.45;
+}
+.sdd-promotion-confirmation-body {
+  overflow:auto;
+  overscroll-behavior:contain;
+  padding:16px 22px;
+}
+.sdd-promotion-confirmation .sdd-promotion-confirmation-product {
+  margin:0;
+  font-size:16px;
+  font-weight:700;
+}
+.sdd-promotion-confirmation .sdd-promotion-confirmation-context {
+  margin:4px 0 16px;
+  color:#50575e;
+}
+.sdd-promotion-timeline {margin:0;padding:0;list-style:none}
+.sdd-promotion-timeline li {position:relative;margin:0;padding:0 0 16px 25px}
+.sdd-promotion-timeline li:last-child {padding-bottom:0}
+.sdd-promotion-timeline li:not(:last-child)::before {
+  position:absolute;
+  inset:13px auto -13px 6px;
+  border-left:2px solid #abb7c5;
+  content:"";
+}
+.sdd-promotion-timeline li::after {
+  position:absolute;
+  top:6px;
+  left:0;
+  width:14px;
+  height:14px;
+  box-sizing:border-box;
+  border:2px solid #646970;
+  border-radius:50%;
+  background:#fff;
+  content:"";
+}
+.sdd-promotion-timeline .sdd-promotion-timeline-highlight::after {
+  border-color:#135e96;
+  background:#135e96;
+}
+.sdd-promotion-timeline-price {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:4px 12px;
+  font-size:15px;
+  line-height:26px;
+}
+.sdd-promotion-timeline-price strong {
+  margin-inline-start:auto;
+  text-align:end;
+  font-size:17px;
+  font-variant-numeric:tabular-nums;
+  overflow-wrap:anywhere;
+}
+.sdd-promotion-timeline-highlight .sdd-promotion-timeline-price {color:#135e96;font-weight:700}
+.sdd-promotion-timeline-time {
+  display:inline-block;
+  margin-top:4px;
+  padding:3px 8px;
+  border-radius:5px;
+  background:#edf3f9;
+  color:#263d54;
+  line-height:1.5;
+}
+.sdd-promotion-confirmation-notes {
+  margin-top:14px;
+  border-top:1px solid #dcdcde;
+  color:#50575e;
+}
+.sdd-promotion-confirmation-notes p {margin:8px 0 0}
+.sdd-promotion-confirmation .sdd-plan-actions {
+  margin:0;
+  padding:12px 22px;
+  border-top:1px solid #dcdcde;
+  background:#fff;
+}
+.sdd-promotion-confirmation .sdd-plan-actions button {min-height:44px}
+@media(max-width:480px) {
+  .sdd-promotion-confirmation h2,.sdd-promotion-confirmation-body,
+  .sdd-promotion-confirmation .sdd-plan-actions {padding-inline:14px}
+  .sdd-promotion-confirmation .sdd-plan-actions button {flex:1 1 auto}
+}
 .sdd-pagination{display:flex;align-items:center;gap:12px;background:#fff;border:1px solid #dcdcde;border-top:0;border-radius:0 0 6px 6px;padding:12px 16px}
 .sdd-error{padding:12px;background:#fcf0f1;border-left:4px solid #d63638;color:#8a2424;overflow-wrap:anywhere}
 .sdd-warning{padding:10px;background:#fcf9e8;border-left:3px solid #996800;font-size:13px}
@@ -1730,3 +1830,17 @@ body.toplevel_page_sdd-stock-price #wpbody-content{padding:0}
 .sdd-cache-backlog .sdd-actions label { display: inline-flex; gap: 8px; align-items: center; }
 .sdd-backlog-counts { padding-inline-start: 20px; }
 .sdd-cache-backlog-preview { border-top: 1px solid #dbe6f4; padding-top: 12px; }
+
+.sdd-reason-field {
+  display:flex;
+  flex-direction:column;
+  gap:6px;
+  margin:12px 0;
+  font-weight:600;
+}
+.sdd-reason-field input {
+  width:100%;
+  box-sizing:border-box;
+  font-weight:400;
+  min-height:38px;
+}

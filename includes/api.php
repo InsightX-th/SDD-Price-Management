@@ -6,7 +6,7 @@ final class API {
     public static function requestId(): string { return self::$requestId ??= wp_generate_uuid4(); }
     public static function error(string $code, string $message, int $status, array $data = []): \WP_Error { return new \WP_Error($code, $message, ['status' => $status, 'request_id' => self::requestId()] + $data); }
     public static function log(string $code, array $diagnostics = []): void {
-        if (!in_array($code, ['writer_failure','schema_failure','publication_failure','external_observation_failure','external_reduction_failure'], true) || !function_exists('wc_get_logger')) { return; }
+        if (!in_array($code, ['writer_failure','schema_failure','publication_failure','external_observation_failure','external_reduction_failure','promotion_alert_failed'], true) || !function_exists('wc_get_logger')) { return; }
         if (class_exists(SystemLogs::class) && !SystemLogs::claimLogEmission()) { return; }
         // WC logger owns rotation/storage. Limit this adapter's error emission to 10/minute (soft).
         $key = 'sdd_log_' . gmdate('YmdHi'); $n = (int) get_transient($key);
@@ -80,7 +80,7 @@ final class API {
             ['/promotion-import', 'POST', [TemporarySales::class,'importPreview'], 'sdd_bulk_edit'],
             ['/promotion-bulk', 'POST', static fn($r) => TemporarySales::bulkCreatePreview($r->get_json_params()), 'sdd_bulk_edit'],
             ['/promotion-import/(?P<id>[a-f0-9-]{36})', 'GET', static fn($r) => TemporarySales::importStatus($r->get_url_params()['id']), 'sdd_bulk_edit'],
-            ['/promotion-import/(?P<id>[a-f0-9-]{36})', 'POST', static fn($r) => TemporarySales::importConfirm($r->get_url_params()['id'], $r->get_json_params()['revision'] ?? null), 'sdd_bulk_edit'],
+            ['/promotion-import/(?P<id>[a-f0-9-]{36})', 'POST', static fn($r) => TemporarySales::importConfirm($r->get_url_params()['id'], $r->get_json_params()['revision'] ?? null, ($r->get_json_params()['large_change']??false)===true, $r->get_json_params()['reason']??''), 'sdd_bulk_edit'],
             ['/promotion-import/(?P<id>[a-f0-9-]{36})/search', 'GET', static fn($r) => TemporarySales::importSearch($r->get_url_params()['id'],$r->get_query_params()['q'] ?? null,(int)($r->get_query_params()['row'] ?? 0)), 'sdd_bulk_edit'],
             ['/promotion-import/(?P<id>[a-f0-9-]{36})/selection', 'POST', static fn($r) => TemporarySales::importSelect($r->get_url_params()['id'],$r->get_json_params()), 'sdd_bulk_edit'],
             ['/promotion-import/(?P<id>[a-f0-9-]{36})/cancel', 'POST', static fn($r) => TemporarySales::importCancel($r->get_url_params()['id']), 'sdd_bulk_edit'],
@@ -95,6 +95,7 @@ final class API {
             ['/bulk/preview', 'POST', static fn($r) => is_wp_error($rate=Bulk::rate())?$rate:Bulk::preview($r->get_json_params()), 'sdd_bulk_edit'],
             ['/operations/(?P<id>[a-f0-9-]{36})/execute', 'POST', static fn($r) => is_wp_error($rate=Bulk::rate())?$rate:Bulk::execute($r->get_url_params()['id'],$r->get_json_params()), 'sdd_edit_products'],
             ['/operations/(?P<id>[a-f0-9-]{36})/stop', 'POST', static fn($r) => Bulk::stop($r->get_url_params()['id'],$r->get_json_params()), 'sdd_edit_products'],
+            ['/operations/(?P<id>[a-f0-9-]{36})/rollback-preview', 'POST', static fn($r) => is_wp_error($rate=Bulk::rate())?$rate:Bulk::rollbackBatch($r->get_url_params()['id'],$r->get_json_params()), 'sdd_rollback'],
             ['/events/(?P<id>[1-9][0-9]{0,17})/rollback-preview', 'POST', static fn($r) => is_wp_error($rate=Bulk::rate())?$rate:Bulk::rollbackPreview($r->get_url_params()['id'],$r->get_json_params()), 'sdd_rollback'],
             ['/products/(?P<id>[1-9][0-9]{0,17})', 'GET', static fn($r) => Catalog::product((int)$r->get_url_params()['id']), 'sdd_view_products'],
             ['/products', 'GET', static fn($r) => Catalog::products($r->get_query_params()), 'sdd_view_products'],
@@ -105,6 +106,8 @@ final class API {
             ['/products/(?P<id>[1-9][0-9]{0,17})/sale-plan', 'POST', static fn($r) => Writer::salePlan((int)$r->get_url_params()['id'], $r->get_json_params()), 'sdd_edit_products'],
             ['/products/(?P<id>[1-9][0-9]{0,17})/temporary-sales', 'GET', static fn($r) => TemporarySales::listing((int)$r->get_url_params()['id']), 'sdd_manage_settings'],
             ['/products/(?P<id>[1-9][0-9]{0,17})/temporary-sales', 'POST', static fn($r) => TemporarySales::create((int)$r->get_url_params()['id'], $r->get_json_params()), 'sdd_manage_settings'],
+            ['/temporary-sales/scan', 'POST', static fn($r) => ($r->get_json_params()['confirmed']??null)===true && current_user_can('sdd_manage_settings') && current_user_can('sdd_edit_products') ? TemporarySales::scan() : self::error('forbidden','ต้องมีสิทธิ์และยืนยันตรวจงานค้าง',403), 'manage_options'],
+            ['/products/(?P<id>[1-9][0-9]{0,17})/temporary-sales/(?P<promotion>[a-f0-9-]{36})/restore', 'POST', static fn($r) => TemporarySales::restore((int)$r->get_url_params()['id'],$r->get_url_params()['promotion'],$r->get_json_params()), 'manage_options'],
             ['/products/(?P<id>[1-9][0-9]{0,17})/temporary-sales/(?P<promotion>[a-f0-9-]{36})/review', 'GET', static fn($r) => TemporarySales::reviewOperations((int)$r->get_url_params()['id'], $r->get_url_params()['promotion']), 'sdd_manage_settings'],
             ['/products/(?P<id>[1-9][0-9]{0,17})/temporary-sales/(?P<promotion>[a-f0-9-]{36})/cancel', 'POST', static fn($r) => TemporarySales::cancel((int)$r->get_url_params()['id'], $r->get_url_params()['promotion'], $r->get_json_params()), 'sdd_manage_settings'],
             ['/brands', 'GET', static fn($r) => self::terms('product_tag', 1, true), 'sdd_view_products'],
@@ -132,11 +135,16 @@ final class API {
     }
     public static function writeInput(mixed $in): array|\WP_Error {
         $bad = static fn() => self::error('invalid_input', 'รูปแบบคำสั่งไม่ถูกต้อง', 400);
-        if (!is_array($in) || array_diff(array_keys($in), ['operation_id','field','value','base_value','base_revision','acknowledgements'])) { return $bad(); }
+        if (!is_array($in) || array_diff(array_keys($in), ['operation_id','field','value','base_value','base_revision','acknowledgements','reason'])) { return $bad(); }
         foreach (['operation_id','field','value','base_value','base_revision'] as $k) { if (!isset($in[$k]) || !is_string($in[$k])) { return $bad(); } }
         if (!preg_match('/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/D', $in['operation_id']) || !in_array($in['field'], Policy::FIELDS, true) || !preg_match('/^(0|[1-9][0-9]{0,17})$/D', $in['base_revision']) || strlen($in['value']) > 64 || strlen($in['base_value']) > 64) { return $bad(); }
+        if (array_key_exists('reason',$in)) {
+            $reason=Policy::changeReason($in['reason']);
+            if (is_wp_error($reason)) { return $reason; }
+            $in['reason']=$reason;
+        }
         $acks = $in['acknowledgements'] ?? [];
-        if (!is_array($acks) || !array_is_list($acks) || count($acks)>3 || count(array_filter($acks, 'is_string')) !== count($acks) || array_diff($acks, ['zero_price','price_change','expired_schedule','schedule_change'])) { return $bad(); }
+        if (!is_array($acks) || !array_is_list($acks) || count($acks)>4 || count(array_filter($acks, 'is_string')) !== count($acks) || array_diff($acks, ['zero_price','price_change','expired_schedule','schedule_change','large_change'])) { return $bad(); }
         $in['acknowledgements'] = array_values(array_unique($acks)); return $in;
     }
     public static function terms(string $taxonomy, int $page, bool $allowed): array|\WP_Error {
@@ -153,7 +161,9 @@ final class API {
     public static function saveSettings(\WP_REST_Request $r): array|\WP_Error {
         if (!current_user_can('manage_options')) { return self::error('forbidden', 'เฉพาะผู้ดูแลเว็บไซต์ที่เปลี่ยนการตั้งค่าร้านได้', 403); }
         $in = $r->get_json_params();
-        if (!is_array($in) || array_diff(array_keys($in), ['brand_ids','write_stop','local_ack']) || (!$in)
+        if (!is_array($in) || array_diff(array_keys($in), ['brand_ids','write_stop','local_ack','warning_percent','promotion_email_alerts']) || (!$in)
+            || (array_key_exists('promotion_email_alerts',$in) && !is_bool($in['promotion_email_alerts']))
+            || (array_key_exists('warning_percent',$in) && (!is_int($in['warning_percent']) || $in['warning_percent']<1 || $in['warning_percent']>100))
             || (array_key_exists('write_stop',$in) && !is_bool($in['write_stop']))
             || (array_key_exists('local_ack',$in) && (!is_bool($in['local_ack']) || !isset($in['write_stop'])))) {
             return self::error('invalid_settings', 'ข้อมูลตั้งค่าไม่ถูกต้อง', 400);

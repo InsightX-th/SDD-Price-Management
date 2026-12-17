@@ -2,7 +2,7 @@
 declare(strict_types=1);
 namespace SDD;
 final class Schema {
-    public const VERSION = '5';
+    public const VERSION = '6';
     private static bool $structureReady = false;
     public static function table(string $name): string {
         global $wpdb;
@@ -76,11 +76,13 @@ final class Schema {
  item_id $uuid DEFAULT NULL,
  request_id $uuid NOT NULL,
  reverts_event_id bigint unsigned DEFAULT NULL,
+ reason varchar(300) DEFAULT NULL,
  created_at datetime NOT NULL,
  PRIMARY KEY  (id),
  UNIQUE KEY item_field (item_id,field),
  KEY product_field (product_id,field,id),
  KEY product_history (product_id,id),
+ KEY operation_lookup (operation_id,field),
  KEY created (created_at,id)
 )" . $common,
             'field_state' => 'CREATE TABLE ' . self::table('field_state') . " (
@@ -98,6 +100,7 @@ final class Schema {
  kind varchar(20) NOT NULL,
  payload_hash char(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
  preview_json longtext DEFAULT NULL,
+ reason varchar(300) DEFAULT NULL,
  status varchar(32) NOT NULL,
  expires_at datetime DEFAULT NULL,
  created_at datetime NOT NULL,
@@ -123,7 +126,8 @@ final class Schema {
  updated_at datetime NOT NULL,
  PRIMARY KEY  (item_id),
  UNIQUE KEY operation_product_field (operation_id,product_id,field),
- KEY operation_status (operation_id,status)
+ KEY operation_status (operation_id,status),
+ KEY event_lookup (event_id)
 )" . $common,
         ];
     }

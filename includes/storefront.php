@@ -8,6 +8,7 @@ final class Storefront {
     public static function boot(): void {
         // Theme setup registers its legacy shortcode/hooks after plugins_loaded.
         add_action('init', [self::class, 'integrate'], 30);
+        add_filter('the_posts',[self::class,'primePosts'],10,1);
         add_filter('woocommerce_get_price_html', [self::class, 'priceHtml'], 30, 2);
         add_filter('woocommerce_available_variation', [self::class, 'variation'], 30, 3);
         add_action('wp_enqueue_scripts', [self::class, 'assets']);
@@ -22,17 +23,38 @@ final class Storefront {
         add_action('woocommerce_single_product_summary', [self::class, 'output'], 11);
         add_action('woocommerce_after_template_part', [self::class, 'afterTemplate'], 10, 4);
     }
-    public static function reset(): void { self::$shown = []; self::$plans = []; }
+    public static function reset(): void { self::$shown = []; }
     public static function assets(): void {
         wp_enqueue_style('sdd-storefront', plugins_url('assets/storefront.css', SDD_FILE), [], SDD_VERSION);
         if (is_product()) { wp_enqueue_script('sdd-storefront', plugins_url('assets/storefront.js', SDD_FILE), ['jquery','wc-add-to-cart-variation'], SDD_VERSION, true); }
     }
+    public static function primePosts(array $posts): array {
+        if (is_admin()) { return $posts; }
+        $ids=[];
+        foreach ($posts as $post) {
+            if ($post instanceof \WP_Post && in_array($post->post_type,['product','product_variation'],true)) { $ids[]=$post->ID; }
+        }
+        self::prime($ids);
+        return $posts;
+    }
+    private static function prime(array $ids): void {
+        if (get_option('sdd_schema_version')!==Schema::VERSION) { return; }
+        $ids=array_values(array_diff(array_unique(array_map('intval',$ids)),array_keys(self::$plans)));
+        global $wpdb;
+        foreach (array_chunk($ids,200) as $batch) {
+            if (!$batch) { continue; }
+            $marks=implode(',',array_fill(0,count($batch),'%d'));
+            $rows=$wpdb->get_results($wpdb->prepare('SELECT * FROM '.Schema::table('temporary_sales')." WHERE product_id IN ($marks) AND status='active' ORDER BY created_at DESC,id DESC",...$batch),ARRAY_A);
+            if ($wpdb->last_error) { continue; }
+            foreach ($batch as $id) { self::$plans[$id]=null; }
+            foreach ($rows as $row) { self::$plans[(int)$row['product_id']]??=$row; }
+        }
+    }
     /** Only return a running, consistent plan; an old snapshot must not label a manually changed price. */
     public static function active(\WC_Product $p): ?array {
         if (get_option('sdd_schema_version') !== Schema::VERSION || !in_array($p->get_type(), ['simple','variation'], true)) { return null; }
-        global $wpdb;
-        if (!array_key_exists($p->get_id(), self::$plans)) { self::$plans[$p->get_id()] = $wpdb->get_row($wpdb->prepare('SELECT * FROM '.Schema::table('temporary_sales')." WHERE product_id=%d AND status='active' ORDER BY created_at DESC LIMIT 1", $p->get_id()), ARRAY_A); }
-        $row = self::$plans[$p->get_id()];
+        self::prime([$p->get_id()]);
+        $row = self::$plans[$p->get_id()]??null;
         if (!$row || (int)$row['starts_at'] > time() || (int)$row['ends_at'] <= time()) { return null; }
         $expected = array_intersect_key(json_decode($row['expected_json'], true), array_flip(['regular_price','sale_price','sale_dates']));
         if ($expected !== TemporarySales::snapshot($p) || $p->get_price('edit') !== $row['sale_price'] || $p->get_price() !== $row['sale_price']) { return null; }
@@ -40,6 +62,7 @@ final class Storefront {
     }
     public static function period(\WC_Product $p): ?array {
         if ($p->is_type('variable')) {
+            self::prime($p->get_visible_children());
             $period = null; $label = null;
             foreach ($p->get_visible_children() as $id) {
                 $child = wc_get_product($id);
@@ -86,6 +109,7 @@ final class Storefront {
     public static function output(): void { echo self::shortcode(); }
     public static function priceHtml(string $html, \WC_Product $p): string {
         if ($p->is_type('variable')) {
+            self::prime($p->get_visible_children());
             $oldPrices = []; $newPrices = [];
             foreach ($p->get_visible_children() as $id) {
                 $child = wc_get_product($id);
