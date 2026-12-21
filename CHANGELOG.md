@@ -1,5 +1,13 @@
 # บันทึกการเปลี่ยนแปลง
 
+## 0.8.0 — 2026-12-21
+
+- เพิ่ม AI Price Import พร้อม OCR, ตรวจและแก้ราคา, จับคู่สินค้าเอง, ยืนยันบางรายการ, เก็บร่าง และลบงานแบบเลือกหลายรายการ
+- ยุติการสร้างชุดโปร CSV แบบเดิม โดยคง AI Import สำหรับไฟล์ CSV และการตรวจชุดเดิม
+- รวมการจัดการ Cloudflare ในเมนูเดียว รองรับ Hybrid, URL/Prefix, การจัดการคิวและประวัติ รวมทั้ง Purge Everything
+- Administrator และ Shop Manager ใช้สิทธิ์จัดการ Cloudflare เท่ากัน
+- ปรับการลองคำสั่ง Bulk ต่อเมื่อเหตุผลที่ยืนยันแล้วเป็นค่าว่าง
+
 ## 0.8.0-rc.1 — Local Release Candidate
 
 - Cloudflare Purge Cache dashboard, Hybrid mode, expanded manual URL/Prefix queue.

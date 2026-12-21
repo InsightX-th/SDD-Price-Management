@@ -1,4 +1,4 @@
-# Cloudflare Purge Cache 0.8.0-rc.1
+# Cloudflare Purge Cache 0.8.0
 
 ## Local dev-sdd (ทดสอบแบบไม่ส่งจริง)
 

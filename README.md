@@ -1,8 +1,11 @@
 # SoundDD Stock & Price
 
-รุ่นทดสอบ **0.8.0-rc.1** เพิ่ม AI Price Import สำหรับตรวจเอกสารคู่กับราคาสินค้าและแก้ไขทีละแถว [คู่มือทดสอบบน Local](docs/ai-price-import-smoke-test.md)
+รุ่นเสถียร **0.8.0** เพิ่ม AI Price Import สำหรับตรวจเอกสารราคาและแก้ไขทีละแถว พร้อมหน้า Cloudflare Purge Cache และโหมด Hybrid
 
-รุ่นเสถียร **0.6.12** เพิ่มการตรวจสถานะโปรก่อนยกเลิก การตรวจงานค้าง การรับช่วงคืนราคา คำเตือนส่วนต่างราคา การย้อนราคาทั้งชุด และการนำเข้า CSV ด้วย SKU หรือ Product ID [บันทึกการเปลี่ยนแปลง](CHANGELOG.md)
+- [รายละเอียดรุ่น 0.8.0](docs/releases/0.8.0.md)
+- [คู่มือ AI Price Import](docs/ai-price-import-smoke-test.md)
+- [คู่มือทดสอบ Cloudflare Purge Cache](docs/cloudflare-purge-rc8-smoke-test.md)
+- [บันทึกการเปลี่ยนแปลง](CHANGELOG.md)
 
 ปลั๊กอินสำหรับผู้ดูแลร้าน SoundDD ใช้จัดการราคาสินค้า ราคาโปร และสถานะสต็อกของ WooCommerce จากหน้าเดียว รองรับการตั้งโปรชั่วคราว ดูประวัติการแก้ไข และตรวจสอบรายการที่ต้องติดตาม
 
