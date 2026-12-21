@@ -146,12 +146,31 @@
   }
   function Settings({ api, run, busy, cfg }) {
     const [s, S] = state(),
+      [gateway, G] = state(null),
+      [pair, setPair] = state(null),
+      [revoke, setRevoke] = state(false),
+      [copied, setCopied] = state(false),
+      [runningTest, setRunningTest] = state(""),
       [results, R] = state({}),
       [saved, mark] = state(false),
       [dirty, setDirty] = state(false);
     effect(() => {
       run(async () => S(await api("ai/settings")));
     }, []);
+    const isGateway = s?.transport === "gateway";
+    effect(() => {
+      if (!isGateway) return;
+      let active = true;
+      async function refresh() {
+        try {
+          const value = await api("ai/gateway/status");
+          if (active) { G(value); if (value.paired) setPair(null); }
+        } catch (_) { if (active) G(null); }
+      }
+      refresh();
+      const timer = setInterval(refresh, 10000);
+      return () => { active = false; clearInterval(timer); };
+    }, [isGateway]);
     if (!s) return "กำลังอ่านการตั้งค่า…";
     const set = (k) => (v) => {
       S({ ...s, [k]: v });
@@ -159,6 +178,40 @@
       mark(false);
       R({});
     };
+    const tests = {
+      connection: "Connection",
+      model: "Model · ภาษาไทย",
+      ...(!s.ocr && { vision: "Vision" }),
+      json: "Structured JSON",
+      ...(s.ocr ? { ocr: "Document Extraction · OCR + AI" } : { document: "Document Extraction" }),
+    };
+    const canTest = !dirty && (isGateway ? gateway?.ready && gateway?.online && !gateway?.paused : s.has_key);
+    async function testOne(test) {
+      setRunningTest(test);
+      try {
+        const started = performance.now();
+        const text = test === "ocr" ? await sampleText(cfg) : undefined;
+        let result;
+        if (isGateway) {
+          const task = await api("ai/gateway/test", { test, text });
+          while (performance.now() - started < 300000) {
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            const status = await api("ai/gateway/test-result", { id: task.id });
+            if (status.result && ["completed", "failed"].includes(status.state)) {
+              result = status.result;
+              break;
+            }
+          }
+          if (!result) throw Error("ยังไม่ได้ผลทดสอบ ตรวจสอบ Gateway และคิวงานแล้วลองอีกครั้ง");
+        } else {
+          result = await api("ai/test", { test, text });
+        }
+        result.ms = Math.round(performance.now() - started);
+        R((prev) => ({ ...prev, [test]: result }));
+      } catch (err) {
+        R((prev) => ({ ...prev, [test]: { ok: false, message: err.message, ms: 0 } }));
+      } finally { setRunningTest(""); }
+    }
     return box(
       "settings",
       box(
@@ -174,6 +227,56 @@
           }),
           " เปิดใช้งาน AI Price Import",
         ),
+        h("label", null, "รูปแบบการเชื่อมต่อ",
+          options(s.transport || "direct", set("transport"), {
+            direct: "Direct API · เชื่อมต่อโดยตรง",
+            gateway: "Local AI Gateway · ผ่าน Mac",
+          })),
+        isGateway ? h("div", { className: "ai-gateway-panel" },
+          h("div", { className: "ai-gateway-title" },
+            h("strong", null, "SoundDD AI Gateway"),
+            h("span", { className: "ai-gateway-badge " + (gateway?.online ? "ai-gateway-online" : "") },
+              gateway?.paused ? "● พักการทำงาน" : gateway?.online ? "● Online" : gateway?.paired ? "● Offline" : "○ ยังไม่เชื่อมต่อ")),
+          gateway?.paired ? h("dl", { className: "ai-gateway-details" },
+            h("dt", null, "อุปกรณ์"), h("dd", null, gateway.name || "Mac"),
+            h("dt", null, "Local AI"), h("dd", null, gateway.ai_online ? "เชื่อมต่อได้" : gateway.ready ? "รอตรวจการเชื่อมต่อ" : "ยังไม่ได้ตั้งค่า"),
+            h("dt", null, "ติดต่อครั้งล่าสุด"), h("dd", null, gateway.last_seen ? new Date(gateway.last_seen * 1000).toLocaleString("th-TH") : "—"),
+            h("dt", null, "คิวทั้งหมด"), h("dd", null, (gateway.queued || 0) + " รอ · " + (gateway.processing || 0) + " กำลังทำงาน")
+          ) : note("ติดตั้ง Gateway บน Mac ที่เข้าถึง DGX Spark ได้ จากนั้นเชื่อมต่อด้วยรหัสครั้งเดียว"),
+          box("bar",
+            gateway?.download && h("a", { className: "sdd-ai-link", href: gateway.download, download: true }, "ดาวน์โหลด Gateway (.dmg)"),
+            !gateway?.paired && btn("สร้างรหัสเชื่อมต่อ", () => run(async () => {
+              setPair(await api("ai/gateway/code", {})); setCopied(false);
+            }), true, busy || !gateway),
+            gateway?.paired && btn("ยกเลิกการเชื่อมต่อ", () => setRevoke(true), false, busy || revoke)
+          ),
+          !gateway?.download && note("Gateway สามารถติดตั้งจากไฟล์ DMG ในชุด Release"),
+          gateway?.history?.length > 0 && h("details", { className: "ai-gateway-history" },
+            h("summary", null, "คิวและประวัติล่าสุด (" + gateway.history.length + ")"),
+            gateway.history.map((item, index) =>
+              h("div", { className: "ai-test", key: index },
+                h("strong", null, item.kind === "import" ? "วิเคราะห์เอกสาร" : "Test " + item.kind),
+                box("grow"),
+                ({ queued: "รอ", leased: "กำลังทำ", completed: "สำเร็จ", failed: "ต้องตรวจ", cancelled: "ยกเลิก" })[item.state] || item.state,
+                h("small", null, "ครั้งที่ " + item.attempt)))),
+
+          pair && !gateway?.paired && h("div", { className: "ai-gateway-pair" },
+            h("strong", null, "รหัสเชื่อมต่อ · ใช้ครั้งเดียว"),
+            h("code", null, pair.code.match(/.{1,6}/g).join(" ")),
+            box("bar",
+              btn(copied ? "คัดลอกแล้ว ✓" : "คัดลอกข้อมูลเชื่อมต่อ", () => run(async () => {
+                await navigator.clipboard.writeText(JSON.stringify({ site: pair.site, code: pair.code })); setCopied(true);
+              }), true, busy),
+              btn("คัดลอกเฉพาะรหัส", () => run(async () => navigator.clipboard.writeText(pair.code)), false, busy)),
+
+            note("กดวางข้อมูลเชื่อมต่อบนโปรแกรม Gateway ภายใน 10 นาที · " + pair.site)
+          ),
+          revoke && h("div", { className: "ai-delete-confirm", role: "group", "aria-label": "ยืนยันยกเลิก Gateway" },
+            h("strong", null, "ยกเลิกการเชื่อมต่ออุปกรณ์?"),
+            note("งานที่รออุปกรณ์เดิมต้องเริ่มใหม่เมื่อเปลี่ยนเครื่อง"),
+            box("bar", btn("กลับ", () => setRevoke(false), false, busy),
+              btn("ยืนยันยกเลิก", () => run(async () => { G(await api("ai/gateway/revoke", {})); setRevoke(false); R({}); }), true, busy)))
+        ) : h(wp.element.Fragment, null,
         field("API Base URL", s.url, set("url"), {
           placeholder: "https://ai.example.com/v1",
           autoComplete: "off",
@@ -198,6 +301,7 @@
           ),
         note(
           "ใช้ HTTPS สำหรับการเชื่อมต่อข้ามเครือข่าย เมื่อเปลี่ยน URL ต้องใส่ Key ใหม่",
+        ),
         ),
         field("Model", s.model, set("model")),
         h(
@@ -273,40 +377,17 @@
               ),
             ),
           ),
-        Object.entries({
-          connection: "Connection",
-          model: "Model · ภาษาไทย",
-          ...(!s.ocr && { vision: "Vision" }),
-          json: "Structured JSON",
-          ...(s.ocr
-            ? { ocr: "Document Extraction · OCR + AI" }
-            : { document: "Document Extraction" }),
-        }).map(([test, name]) =>
-          h(
-            "div",
-            { key: test, className: "ai-test" },
-            btn(
-              "Test " + name,
-              () =>
-                run(async () => {
-                  const started = performance.now();
-                  const text =
-                    test === "ocr" ? await sampleText(cfg) : undefined;
-                  const res = await api("ai/test", { test, text });
-                  if (test === "ocr")
-                    res.ms = Math.round(performance.now() - started);
-                  R({ ...results, [test]: res });
-                }),
-              false,
-              busy || dirty || !s.has_key,
-            ),
-            results[test] &&
-              h(
-                "span",
-                { className: results[test].ok ? "ai-ok" : "ai-error" },
-                results[test].message + " · " + results[test].ms + " ms",
-              ),
-          ),
+        btn("ทดสอบทั้งหมด", () => run(async () => {
+          R({}); for (const test of Object.keys(tests)) await testOne(test);
+        }), true, busy || !canTest),
+        Object.entries(tests).map(([test, name]) =>
+          h("div", { key: test, className: "ai-test" },
+            btn("Test " + name, () => run(() => testOne(test)), false, busy || !canTest),
+            runningTest === test && h("span", { role: "status" }, "กำลังทดสอบ…"),
+            results[test] && h("span", {
+                className: results[test].ok ? "ai-ok" : "ai-error",
+              }, results[test].message + " · " + results[test].ms + " ms")
+          )
         ),
         note("OpenAI Compatible · ครั้งละ 1 งาน · เก็บเอกสารและร่าง 7 วัน"),
       ),
@@ -375,6 +456,7 @@
           result.failed.map((f) => (list.find((j) => j.id === f.id)?.name || f.id) + " (" + f.message + ")").join(" · ") : "")
       );
     }
+    const [gatewayStatus, setGatewayStatus] = state(null);
     const input = ref(null);
     const add = (fs) => {
       const added = Array.from(fs);
@@ -386,6 +468,7 @@
         L(v.jobs);
         E(v.enabled);
         setOCR(v.ocr);
+        setGatewayStatus(v.gateway);
       });
       const paste = (e) => {
         if (e.clipboardData?.files.length) add(e.clipboardData.files);
@@ -470,6 +553,11 @@
           ),
         enabled === false &&
           note("ยังไม่ได้เปิด AI กรุณาตั้งค่าการเชื่อมต่อก่อนวิเคราะห์"),
+        gatewayStatus && h("div", { className: "ai-gateway-panel" },
+          h("strong", null, gatewayStatus.online ? "● Gateway ออนไลน์" : "○ Gateway ออฟไลน์"),
+          note(!gatewayStatus.ready ? "ผู้ดูแลต้องเชื่อมต่อและตั้งค่า Gateway ก่อน" :
+            gatewayStatus.online ? "รับงานไปวิเคราะห์เบื้องหลัง" : "อัปโหลดได้ งานจะเริ่มเมื่อ Gateway ออนไลน์")),
+
         h(
           "button",
           {
@@ -523,7 +611,7 @@
           "วิเคราะห์ไฟล์ →",
           () => run(upload),
           true,
-          busy || !enabled || !files.length,
+          busy || !enabled || !files.length || (gatewayStatus && !gatewayStatus.ready),
         ),
         progress,
       ),
@@ -1533,6 +1621,14 @@
               : box(
                   "card",
                   h("h2", null, job.name),
+                  job.gateway && h("div", { className: "ai-gateway-panel", role: "status" },
+                    h("strong", null, job.gateway.destination_changed ? "การตั้งค่า Gateway เปลี่ยน" :
+                      !job.gateway.online ? "รอ AI Gateway เชื่อมต่อ" :
+                      job.gateway.paused ? "Gateway พักการทำงาน" :
+                      !job.gateway.ai_online ? "Gateway กำลังตรวจการเชื่อมต่อ Local AI" :
+                      "ส่งเอกสารไปประมวลผลผ่าน Gateway"),
+                    note(job.gateway.destination_changed ? "ยกเลิกงานและเริ่มใหม่ด้วยการตั้งค่าล่าสุด" :
+                      "ปิดหน้านี้แล้วกลับมาเปิดงานของฉันได้หลังอัปโหลดครบ")),
                   stages[job.state] +
                     " · " +
                     job.done +

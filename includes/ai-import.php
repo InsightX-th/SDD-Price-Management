@@ -5,12 +5,14 @@ namespace SDD;
 require_once __DIR__.'/ai-client.php';
 require_once __DIR__.'/ai-documents.php';
 require_once __DIR__.'/ai-prices.php';
+require_once __DIR__.'/ai-gateway.php';
 
 final class AIImport {
     private const WORK='sdd_ai_process_page';
     private static function table():string {global $wpdb;return $wpdb->prefix.'sdd_ai_import';}
     public static function boot():void {
         add_action('rest_api_init',[self::class,'routes']);
+        add_action('rest_api_init',[AIGateway::class,'routes']);
         add_action(self::WORK,[self::class,'work']);
         add_action('sdd_ai_cleanup',[self::class,'cleanup']);
         add_action('admin_init',static function(){
@@ -29,11 +31,13 @@ final class AIImport {
             if ($ok===false) return;
             update_option('sdd_ai_schema','1',false);
         }
+        AIGateway::install();
         if (!wp_next_scheduled('sdd_ai_cleanup')) wp_schedule_event(time()+300,'hourly','sdd_ai_cleanup');
     }
     public static function cleanup():void {
         global $wpdb;
         $wpdb->query($wpdb->prepare('DELETE FROM '.self::table().' WHERE expires<=%d',time()));
+        AIGateway::cleanup();
     }
     private static function store(array $job,string $slot,array $data):void {
         global $wpdb;
@@ -68,7 +72,8 @@ final class AIImport {
     }
     private static function start(array $in):array {
         global $wpdb;
-        if (!AIClient::settings()['enabled']||!AIClient::settings()['has_key']) throw new \RuntimeException('เปิดใช้งาน AI และกรอก Key ในการตั้งค่าก่อน');
+        $settings=AIClient::settings();
+        if (!$settings['enabled']||($settings['transport']==='gateway'?!AIGateway::ready():!$settings['has_key'])) throw new \RuntimeException('เปิดใช้งาน AI และตั้งค่าการเชื่อมต่อก่อน');
         $mode=$in['mode']??'';
         if (!in_array($mode,['regular','temporary','permanent'],true)) throw new \RuntimeException('เลือกประเภทการปรับราคา');
         $hash=$in['hash']??'';
@@ -76,13 +81,13 @@ final class AIImport {
         if (empty($in['repeat']) && $wpdb->get_var($wpdb->prepare("SELECT job FROM ".self::table()." WHERE actor=%d AND slot=%s AND expires>%d LIMIT 1",get_current_user_id(),'hash-'.$hash,time()))) throw new \RuntimeException('พบไฟล์ชุดเดิมในงานร่าง เลือกเปิดงานเดิมหรือยืนยันอัปโหลดซ้ำ');
         $job=['id'=>wp_generate_uuid4(),'actor'=>get_current_user_id(),'mode'=>$mode,'expires'=>time()+7*DAY_IN_SECONDS,
             'name'=>sanitize_file_name($in['name']??''),'state'=>'upload','done'=>0,'revision'=>0,'pages'=>[],'rows'=>[],'files'=>[],'size'=>0,
-            'ocr'=>AIClient::settings()['ocr'],'destination'=>self::destination(),'hash'=>$hash];
+            'ocr'=>$settings['ocr'],'transport'=>$settings['transport'],'destination'=>self::destination(),'hash'=>$hash];
         self::save($job);
         return $job;
     }
     private static function destination():string {
         $s=AIClient::settings();
-        return hash('sha256',$s['url'].'|'.$s['model']);
+        return $s['transport']==='gateway'?AIGateway::destination():hash('sha256',$s['url'].'|'.$s['model']);
     }
     private static function upload(array &$job,array $file,array $form):void {
         $path=$file['tmp_name']??'';
@@ -111,23 +116,14 @@ final class AIImport {
         try {
             self::locked('worker',static function()use($id){
                 $job=self::read($id,'draft',true);
-                if ($job['state']!=='running') return;
+                if ($job['state']!=='running'||($job['transport']??'direct')==='gateway') return;
                 wp_set_current_user($job['actor']);
                 $i=$job['done']; $page=$job['pages'][$i]; $message='';
                 try {
                     if (!TemporarySales::canImport()||$job['destination']!==self::destination()) throw new \RuntimeException('สิทธิ์หรือปลายทางเปลี่ยน กรุณาสร้างงานใหม่');
-                    $src=self::read($id,'page-'.$i);
-                    $input=isset($src['image'])?'':wp_json_encode($src,JSON_UNESCAPED_UNICODE);
-                    $image=$src['image']??null;
-                    if (isset($src['ocr'])) {
-                        $image=null;
-                        $input="OCR text, lines numbered from 1:\n";
-                        foreach(explode("\n",$src['ocr']) as $num=>$line) $input.=($num+1).' | '.$line."\n";
-                    }
+                    [$src,$input,$image]=self::source($job);
                     $items=($src['ocr']??null)===''?[]:AIClient::extract($input,$image,$job['mode']);
-                    if (count($items)+count($job['rows'])>500) throw new \RuntimeException('เกิน 500 รายการ กรุณาแบ่งเอกสาร');
-                    $rows=[];
-                    foreach($items as $item) $rows[]=AIPrices::row($item,$src,$i);
+                    $rows=self::rows($job,$src,$items);
                     $page['state']=$items?'ok':'empty';
                     $page['count']=count($rows);
                     $job['rows']=array_merge($job['rows'],$rows);
@@ -139,19 +135,109 @@ final class AIImport {
                 // Check and save under the same per-job lock used by those actions.
                 self::locked($id,static function()use($id,$job,$i,$page,$message){
                     if (self::read($id)['revision']!==$job['revision']) return;
-                    unset($page['error']);
-                    if ($page['state']==='error') $page['error']=$message;
-                    $job['pages'][$i]=$page;
-                    $job['done']++;
-                    while(isset($job['pages'][$job['done']])&&$job['pages'][$job['done']]['state']!=='pending') $job['done']++;
-                    if ($job['done']>=count($job['pages'])) $job['state']='review';
-                    self::save($job);
-                    if ($job['state']==='running') self::enqueue($id);
+                    self::advance($job,$page,$message);
                 });
             });
         } catch (\RuntimeException $e) {
             if (str_contains($e->getMessage(),'กำลังทำ')) self::enqueue($id,15);
         } finally {wp_set_current_user($actor);}
+    }
+    private static function source(array $job):array {
+        $src=self::read($job['id'],'page-'.$job['done'],true);
+        $input=isset($src['image'])?'':wp_json_encode($src,JSON_UNESCAPED_UNICODE);
+        $image=$src['image']??null;
+        if (isset($src['ocr'])) {
+            $image=null;$input="OCR text, lines numbered from 1:\n";
+            foreach(explode("\n",$src['ocr']) as $num=>$line) $input.=($num+1).' | '.$line."\n";
+        }
+        return [$src,$input,$image];
+    }
+    private static function rows(array $job,array $src,array $items):array {
+        if (count($items)+count($job['rows'])>500) throw new \RuntimeException('เกิน 500 รายการ กรุณาแบ่งเอกสาร');
+        $rows=[];
+        foreach ($items as $item) $rows[]=AIPrices::row($item,$src,$job['done']);
+        return $rows;
+    }
+    private static function dispatch(array $job):void {
+        if (($job['transport']??'direct')==='gateway') AIGateway::queue($job);
+        else self::enqueue($job['id']);
+    }
+    private static function persist(array &$job):void {
+        global $wpdb;
+        if (($job['transport']??'direct')!=='gateway'||$job['state']!=='running') {
+            self::save($job);
+            if ($job['state']==='running') self::dispatch($job);
+            return;
+        }
+        if ($wpdb->query('START TRANSACTION')===false) throw new \RuntimeException('เริ่มบันทึกคิว Gateway ไม่สำเร็จ');
+        try {
+            self::save($job);self::dispatch($job);
+            if ($wpdb->query('COMMIT')===false) throw new \RuntimeException('บันทึกคิว Gateway ไม่สำเร็จ');
+        } catch (\Throwable $e) {$wpdb->query('ROLLBACK');throw $e;}
+    }
+    private static function advance(array &$job,array $page,string $message):void {
+        unset($page['error']);
+        if ($page['state']==='error') $page['error']=$message;
+        $job['pages'][$job['done']]=$page;
+        $job['done']++;
+        while(isset($job['pages'][$job['done']])&&$job['pages'][$job['done']]['state']!=='pending') $job['done']++;
+        if ($job['done']>=count($job['pages'])) $job['state']='review';
+        self::save($job);
+        if ($job['state']==='running') self::dispatch($job);
+    }
+    public static function gatewayLock(string $id,callable $run):mixed {return self::locked($id,$run);}
+    private static function gatewayJob(array $task):?array {
+        try {$job=self::read($task['job'],'draft',true);} catch (\RuntimeException $e) {return null;}
+        return $job['state']==='running'&&($job['transport']??'direct')==='gateway'&&$job['revision']===(int)$task['revision']?$job:null;
+    }
+    public static function gatewayRequest(array $task):?array {
+        return self::locked($task['job'],static function()use($task){
+            $job=self::gatewayJob($task);
+            if (!$job||$job['destination']!==self::destination()||!AIClient::settings()['enabled']) return null;
+            $actor=get_current_user_id();
+            try {
+                wp_set_current_user($job['actor']);
+                if (!TemporarySales::canImport()) return null;
+                [$src,$input,$image]=self::source($job);
+                return AIClient::extractionRequest($input,$image,$job['mode'])+['display'=>['name'=>$job['pages'][$job['done']]['name'],'page'=>$job['done']+1,'total'=>count($job['pages'])]];
+            } finally {wp_set_current_user($actor);}
+        });
+    }
+    // Caller holds the per-job lock until its transaction has committed.
+    public static function gatewayFinish(array $task,?array $items,string $message):bool {
+        $job=self::gatewayJob($task);
+        if (!$job) return false;
+        $actor=get_current_user_id();
+        try {
+            wp_set_current_user($job['actor']);
+            if (!TemporarySales::canImport()||$job['destination']!==self::destination()||!AIClient::settings()['enabled']) {
+                foreach ($job['pages'] as &$page) if ($page['state']==='pending') {
+                    $page['state']='error';$page['error']='สิทธิ์หรือการตั้งค่า AI เปลี่ยน กรุณาสร้างงานใหม่';
+                }
+                unset($page);
+                $job['done']=count($job['pages']);$job['state']='review';self::save($job);return true;
+            }
+            $page=$job['pages'][$job['done']];
+            try {
+                if ($message!=='') throw new \RuntimeException($message);
+                [$src]=self::source($job);
+                if (($src['ocr']??null)==='') $items=[];
+                $rows=self::rows($job,$src,$items??[]);
+                $page['state']=$rows?'ok':'empty';$page['count']=count($rows);
+                $job['rows']=array_merge($job['rows'],$rows);
+            } catch (\Throwable $e) {
+                $page['state']='error';$message=$e instanceof \RuntimeException?$e->getMessage():'อ่านหน้านี้ไม่สำเร็จ';
+            }
+            self::advance($job,$page,$message);
+            return true;
+        } finally {wp_set_current_user($actor);}
+    }
+    private static function decorate(array $job):array {
+        if (($job['transport']??'direct')==='gateway'&&$job['state']==='running') {
+            $job['gateway']=array_intersect_key(AIGateway::status(),array_flip(['ready','online','ai_online','paused']));
+            $job['gateway']['destination_changed']=$job['destination']!==self::destination();
+        }
+        return $job;
     }
     private static function deleteJobs(array $ids):array {
         global $wpdb;
@@ -175,6 +261,7 @@ final class AIImport {
                     if ($wpdb->query($sql)===false) throw new \RuntimeException('ลบงานไม่สำเร็จ');
                     if (function_exists('as_unschedule_all_actions')) as_unschedule_all_actions(self::WORK,[$id],'sdd-ai');
                     wp_clear_scheduled_hook(self::WORK,[$id]);
+                    if (($job['transport']??'direct')==='gateway') AIGateway::cancel($id);
                 });
                 $deleted[]=$id;
             } catch (\RuntimeException $e) {
@@ -201,27 +288,32 @@ final class AIImport {
         try {
             $path=$r->get_route();$post=$r->get_method()==='POST';$in=$r->get_json_params()?:[];
             $params=$r->get_url_params();
-            if ($path==='/sdd/v1/ai/settings') return $post?AIClient::save($in):AIClient::settings();
+            if ($path==='/sdd/v1/ai/settings') return $post?self::locked('worker',fn()=>AIGateway::saveSettings($in)):AIClient::settings();
+            if ($path==='/sdd/v1/ai/test'&&AIClient::settings()['transport']==='gateway') return API::error('gateway_test','ใช้การทดสอบผ่าน Gateway',409);
             if ($path==='/sdd/v1/ai/test') return self::locked('worker',fn()=>AIClient::test($in['test']??'',(string)($in['text']??'')));
             if ($path==='/sdd/v1/ai/find') return AIPrices::search((string)$r->get_param('q'),(int)$r->get_param('page'));
             if ($path==='/sdd/v1/ai/imports/delete') return self::deleteJobs(is_array($in['ids']??null)?$in['ids']:[]);
             if ($path==='/sdd/v1/ai/imports') {
                 if ($post) return self::start($in);
                 $list=$wpdb->get_col($wpdb->prepare("SELECT payload FROM ".self::table()." WHERE slot='summary' AND actor=%d AND expires>%d ORDER BY expires DESC LIMIT 100",get_current_user_id(),time()));
-                return ['jobs'=>array_map(fn($v)=>json_decode($v,true),$list),'ocr'=>AIClient::settings()['ocr'],'enabled'=>AIClient::settings()['enabled']];
+                return ['jobs'=>array_map(fn($v)=>json_decode($v,true),$list),'ocr'=>AIClient::settings()['ocr'],'enabled'=>AIClient::settings()['enabled'],'transport'=>AIClient::settings()['transport'],'gateway'=>AIClient::settings()['transport']==='gateway'?array_intersect_key(AIGateway::status(),array_flip(['ready','online','ai_online','paused'])):null];
             }
             $id=$params['job'];
-            if (!$post) return self::read($id,isset($params['page'])?'page-'.(int)$params['page']:'draft');
+            if (!$post) {
+                $data=self::read($id,isset($params['page'])?'page-'.(int)$params['page']:'draft');
+                return isset($params['page'])?$data:self::decorate($data);
+            }
             return self::locked($id,static function()use($r,$id,$params,$in){
                 $job=self::read($id);$action=$params['action']??'row';
                 if ($action==='upload') {
                     self::upload($job,$r->get_file_params()['file']??[],$r->get_body_params());
                 } else {
                     if (($in['revision']??null)!==$job['revision']) throw new \RuntimeException('มีการเปลี่ยนแปลง กรุณาเปิดงานล่าสุด');
-                    if ($action==='resume'&&$job['state']==='running') {self::enqueue($id);return $job;}
+                    if ($action==='resume'&&$job['state']==='running') {self::dispatch($job);return self::decorate($job);}
                     if ($action==='cancel'&&$job['state']!=='review') {
                         $job['state']='cancelled';
                         self::save($job);
+                        if (($job['transport']??'direct')==='gateway') AIGateway::cancel($id);
                         return $job;
                     }
                     elseif ($action==='run'&&$job['pages']&&$job['state']==='upload') {
@@ -252,9 +344,8 @@ final class AIImport {
                         } else throw new \RuntimeException('คำสั่งไม่ถูกต้อง');
                     } else throw new \RuntimeException('สถานะงานเปลี่ยนแล้ว');
                 }
-                self::save($job);
-                if ($job['state']==='running') self::enqueue($id);
-                return $job;
+                self::persist($job);
+                return self::decorate($job);
             });
         } catch (\RuntimeException $e) {return API::error('ai_import',$e->getMessage(),409);}
         catch (\Throwable $e) {return API::error('ai_failed','ไม่สามารถดำเนินการได้ ตรวจรูปแบบข้อมูลและสถานะงาน',400);}

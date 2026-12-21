@@ -367,3 +367,19 @@
   border: 1px solid #e4b6a9;
   border-radius: 8px;
 }
+/* Gateway setup and live status. */
+.ai-gateway-panel {
+  background: #f7faff;
+  border: 1px solid #d4e2f2;
+  border-radius: 10px;
+  padding: 16px;
+  margin: 15px 0;
+}
+.ai-gateway-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.ai-gateway-badge { background: #edf0f5; color: #41536b; padding: 5px 10px; border-radius: 20px; font-size: 13px; font-weight: 650; }
+.ai-gateway-online { background: #e5f5ec; color: #08683d; }
+.ai-gateway-details { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(0, 1.3fr); gap: 8px 14px; margin: 15px 0; }
+.ai-gateway-details dt { color: #5a6d83; }
+.ai-gateway-details dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.ai-gateway-pair { padding: 14px; margin-top: 12px; background: white; border: 1px solid #c6d7ea; border-radius: 8px; }
+.ai-gateway-pair code { display: block; font-size: clamp(14px, 2vw, 20px); word-spacing: 6px; margin: 12px 0; background: transparent; overflow-wrap: anywhere; }
