@@ -250,7 +250,7 @@
             }), true, busy || !gateway),
             gateway?.paired && btn("ยกเลิกการเชื่อมต่อ", () => setRevoke(true), false, busy || revoke)
           ),
-          !gateway?.download && note("Gateway สามารถติดตั้งจากไฟล์ DMG ในชุด Release Candidate"),
+          !gateway?.download && note("Gateway สามารถติดตั้งจากไฟล์ DMG ในชุด Release"),
           gateway?.history?.length > 0 && h("details", { className: "ai-gateway-history" },
             h("summary", null, "คิวและประวัติล่าสุด (" + gateway.history.length + ")"),
             gateway.history.map((item, index) =>

@@ -31,7 +31,7 @@ $ok($settings['transport']==='gateway','Gateway mode selectable without direct A
 $ok($remote('claim',[],'',true),'unauthenticated claim denied');
 $code=$admin('code')['code'];
 $ok($remote('pair',['code'=>'wrong','protocol'=>1],'',true),'invalid pairing code denied');
-$pair=$remote('pair',['code'=>$code,'protocol'=>1,'name'=>'Fixture Mac','version'=>'0.8.1-rc.1']);
+$pair=$remote('pair',['code'=>$code,'protocol'=>1,'name'=>'Fixture Mac','version'=>SDD_VERSION]);
 $token=$pair['token'];
 $ok($remote('pair',['code'=>$code,'protocol'=>1],'',true),'pairing code single use');
 $device=get_option('sdd_ai_gateway_device');

@@ -52,7 +52,7 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 
 struct GatewayClient {
     static let protocolVersion = 1
-    static let version = "0.8.1-rc.1"
+    static let version = "0.8.1"
     private let session: URLSession
     init() {
         let configuration = URLSessionConfiguration.ephemeral
