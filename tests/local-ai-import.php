@@ -13,7 +13,7 @@ add_filter('pre_http_request',static function($response,$args,$url)use(&$mock,&$
     $text=$mode==='bad'?'oops':wp_json_encode(['items'=>$mock]);
     return ['response'=>['code'=>$mode==='401'?401:200],'body'=>wp_json_encode(['choices'=>[['message'=>['content'=>$text]]]])];
 },10,3);
-$s=AIClient::save(['enabled'=>true,'model'=>'fixture','url'=>'https://fixture.invalid/v1','key'=>'fixture-not-a-real-key']);
+$s=AIClient::save(['transport'=>'direct','enabled'=>true,'model'=>'fixture','url'=>'https://fixture.invalid/v1','key'=>'fixture-not-a-real-key']);
 $ok($s['has_key']&&!isset($s['key']),'Key masked');
 foreach(['timeout','401','offline','bad'] as $mode) $ok(!AIClient::test('document')['ok'],'AI rejects '.$mode);
 $mode='ok';

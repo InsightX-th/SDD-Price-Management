@@ -2,6 +2,7 @@
 
 รุ่นเสถียร **0.8.0** เพิ่ม AI Price Import สำหรับตรวจเอกสารราคาและแก้ไขทีละแถว พร้อมหน้า Cloudflare Purge Cache และโหมด Hybrid
 
+- รุ่นทดสอบ **0.8.1-rc.1** เพิ่ม Local AI Gateway สำหรับ Mac · [รายละเอียดรุ่น](docs/releases/0.8.1-rc.1.md) · [คู่มือติดตั้งและทดสอบ](docs/ai-gateway-user-guide.md)
 - [รายละเอียดรุ่น 0.8.0](docs/releases/0.8.0.md)
 - [คู่มือ AI Price Import](docs/ai-price-import-smoke-test.md)
 - [คู่มือทดสอบ Cloudflare Purge Cache](docs/cloudflare-purge-rc8-smoke-test.md)
