@@ -1844,3 +1844,20 @@ body.toplevel_page_sdd-stock-price #wpbody-content{padding:0}
   font-weight:400;
   min-height:38px;
 }
+
+/* Cloudflare dashboard */
+.sdd-cache-dashboard{max-width:1280px;margin:16px auto}
+.sdd-cache-nav{display:flex;gap:8px;flex-wrap:wrap;border-bottom:1px solid #d6e2f0;padding-bottom:12px;margin:12px 0}
+.sdd-cache-nav button[aria-pressed=true]{background:#eaf2ff;border-color:#2868cf;color:#0b4ca7;font-weight:700}
+.sdd-cache-kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:16px 0}
+.sdd-cache-kpis>div{display:grid;gap:8px;border:1px solid #d6e2f0;border-radius:10px;padding:16px;background:#f8fbff}
+.sdd-cache-kpis strong{font-size:28px;color:#17395e;line-height:1.2}
+.sdd-cache-kpis>div:last-child strong{color:#a84024}
+.sdd-cache-dashboard details>summary{cursor:pointer;padding:8px}
+.sdd-cache-dashboard details:has(input[aria-label="พิมพ์โดเมนเพื่อยืนยันการล้างแคชทั้ง Zone"])>summary{color:#a52825;font-weight:700}
+.sdd-cache-dashboard .sdd-audit-tools{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px}
+@media(max-width:640px){.sdd-cache-kpis{gap:6px}.sdd-cache-kpis>div{padding:10px}.sdd-cache-kpis strong{font-size:22px}.sdd-cache-kpis span{font-size:12px}.sdd-cache-nav button{flex:1 1 40%}}
+.sdd-app .sdd-cache-dashboard{width:min(100%,1120px);max-width:1120px;box-sizing:border-box}
+.sdd-app .sdd-cache-nav button[aria-pressed=true]{background:#eaf2ff;border-color:#2868cf;color:#0b4ca7;font-weight:700}
+.sdd-cache-extra{margin:16px 0}
+@media(max-width:680px){.sdd-topbar .sdd-main-nav:has(button:nth-child(5)){grid-template-columns:repeat(3,minmax(0,1fr))}.sdd-topbar .sdd-main-nav button{height:auto;min-height:50px;padding:8px 4px;white-space:normal}.sdd-app .sdd-cache-dashboard{margin:12px auto}}

@@ -249,6 +249,25 @@ namespace {
         $check(count($calls)===1&&count($calls[0])===1&&$backlog()['state']==='paused'
             &&(int)$wpdb->get_var("SELECT COUNT(*) FROM $j WHERE status='accepted'")===10,'Large backlog observes the batch cap and only acknowledges jobs that were actually claimed');
 
+        $reset();$options['sdd_cache_settings']['purge_mode']='hybrid';
+        $regular=$make(1,true,false,false);$scheduledId=$make(1,true,false,true);
+        $wpdb->query("UPDATE $j SET source='temporary_start' WHERE id=$scheduledId");
+        \SDD\CachePurge::dispatch();
+        $check($job($scheduledId)['status']==='accepted'&&$job($regular)['status']==='processing','Hybrid sends scheduled promotions ahead of manual jobs');
+        $prefixJob=$make(1,true,false,true);
+        $draft=$command('preview',['scope'=>'all']);$command('start',['id'=>$draft['id'],'pace'=>'continuous']);
+        \SDD\CachePurge::dispatch();
+        $GLOBALS['epochOffset']=62;\SDD\CachePurge::dispatch();
+        $check($job($regular)['status']==='accepted'&&$job($prefixJob)['status']==='accepted','Expanded manual scope includes URL and Prefix');
+        $reset();$options['sdd_cache_settings']['purge_mode']='hybrid';
+        for($i=0;$i<40;$i++) $make(1,true,false,false);
+        $draft=$command('preview',['scope'=>'all']);$command('start',['id'=>$draft['id'],'pace'=>'continuous']);
+        \SDD\CachePurge::dispatch();
+        $check(count($calls)===1&&count($calls[0])===1&&(int)$wpdb->get_var("SELECT COUNT(*) FROM $j WHERE status='accepted'")===40,'Expanded run groups identical targets across jobs before HTTP');
+        $reset();$old=$make(1,true,false,true);$ids=\SDD\CachePurge::zoneCoverage('fixture-zone');
+        $new=$make(1,true,false,true);$dry=$make(1,true,true,true);
+        $check(\SDD\CachePurge::acknowledgeZoneCoverage($ids)===1&&$job($old)['status']==='accepted'&&$job($new)['status']==='processing'&&$job($dry)['status']==='processing','Zone coverage only acknowledges exact previously visible live jobs');
+
         echo "$checks isolated MySQL worker checks passed\n";
     }finally{$wpdb->dbh->query('DROP DATABASE '.DB_NAME);$wpdb->dbh->close();}
 }

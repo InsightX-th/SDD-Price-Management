@@ -3,9 +3,10 @@ declare(strict_types=1);
 namespace SDD;
 
 final class DebugHistory {
-    private const VERSION = '2';
+    private const VERSION = '3';
     private const LIMIT = 10000;
     private const DAYS = 7;
+    private const CLOUDFLARE_DAYS = 30;
     private const PAGE_SIZE = 25;
     private static ?\WeakMap $requests = null;
     private static array $routes = [];
@@ -53,13 +54,14 @@ final class DebugHistory {
  target_count smallint unsigned NOT NULL DEFAULT 0,
  job_ids varchar(420) NOT NULL DEFAULT '',
  run_id char(36) NOT NULL DEFAULT '',
+ actor_id bigint unsigned NOT NULL DEFAULT 0,
  PRIMARY KEY  (id),
  KEY kind_id (kind,id),
  KEY run_id (run_id,id),
  KEY occurred (occurred)
 ) " . $wpdb->get_charset_collate() . ';');
             $columns = $wpdb->get_col("SHOW COLUMNS FROM $table");
-            if (!$wpdb->last_error && !array_diff(['id','kind','occurred','method','route','status','duration_ms','outcome','origin','target_kind','target_count','job_ids','run_id'], $columns)) {
+            if (!$wpdb->last_error && !array_diff(['id','kind','occurred','method','route','status','duration_ms','outcome','origin','target_kind','target_count','job_ids','run_id','actor_id'], $columns)) {
                 update_option('sdd_debug_schema_version', self::VERSION, false);
             }
         } catch (\Throwable) { /* Retry optional storage setup after the cooldown. */ }
@@ -101,8 +103,10 @@ final class DebugHistory {
 
     public static function startCloudflare(string $origin, array $jobs, string $kind, int $count, int|float $start, ?string $runId = null): int {
         $ids = array_values(array_unique(array_filter(array_map('intval', $jobs), static fn(int $id): bool => $id > 0)));
+        $actor=function_exists('get_current_user_id')?get_current_user_id():0;
+        if ($runId && class_exists(CacheBacklog::class)) { try { $run=CacheBacklog::state();if (($run['id']??null)===$runId) $actor=(int)($run['actor']??0); }catch (\Throwable) {} }
         return self::append('cloudflare', 'POST', '/client/v4/zones/{zone}/purge_cache', 0, $start, [
-            'outcome' => 'started',
+            'outcome' => 'started', 'actor_id'=>$actor,
             'origin' => in_array($origin, ['connection','backlog','probe','purge_all'], true) ? $origin : 'queue',
             'run_id' => $runId && preg_match('/^[a-f0-9-]{36}$/D',$runId) ? $runId : '',
             'target_kind' => match ($kind) {'prefixes'=>'prefixes','purge_everything'=>'everything',default=>'files'},
@@ -178,7 +182,7 @@ final class DebugHistory {
         global $wpdb;
         $table = self::table();
         $where = 'kind=%s AND occurred >= %d';
-        $params = [$kind, time() - self::DAYS * DAY_IN_SECONDS];
+        $params = [$kind, time() - ($kind==='cloudflare'?self::CLOUDFLARE_DAYS:self::DAYS) * DAY_IN_SECONDS];
         if ($route !== '') {
             [$method, $path] = explode(' ', $route, 2);
             $where .= ' AND method=%s AND route=%s';
@@ -197,7 +201,7 @@ final class DebugHistory {
         }
         $previous = $wpdb->suppress_errors();
         try {
-            $rows = $wpdb->get_results($wpdb->prepare("SELECT id,occurred,method,route,status,duration_ms,outcome,origin,target_kind,target_count,job_ids,run_id
+            $rows = $wpdb->get_results($wpdb->prepare("SELECT id,occurred,method,route,status,duration_ms,outcome,origin,target_kind,target_count,job_ids,run_id,actor_id
                 FROM $table WHERE $where ORDER BY id DESC LIMIT %d OFFSET %d", ...[...$params, self::PAGE_SIZE + 1, ((int)$page - 1) * self::PAGE_SIZE]), ARRAY_A);
             if (!is_array($rows) || $wpdb->last_error) { return API::error('debug_unavailable', 'อ่านประวัติ API ไม่สำเร็จ', 503); }
         } finally {
@@ -223,7 +227,7 @@ final class DebugHistory {
         if (!self::ready()) { return; }
         global $wpdb;
         $table = self::table();
-        $wpdb->query($wpdb->prepare("DELETE FROM $table WHERE occurred < %d", time() - self::DAYS * DAY_IN_SECONDS));
+        $wpdb->query($wpdb->prepare("DELETE FROM $table WHERE (kind='cloudflare' AND occurred < %d) OR (kind<>'cloudflare' AND occurred < %d)", time()-self::CLOUDFLARE_DAYS*DAY_IN_SECONDS,time()-self::DAYS*DAY_IN_SECONDS));
         foreach (['cloudflare', 'rest'] as $kind) {
             $oldest = $wpdb->get_var($wpdb->prepare("SELECT id FROM $table WHERE kind=%s ORDER BY id DESC LIMIT 1 OFFSET %d", $kind, self::LIMIT - 1));
             if ($oldest) { $wpdb->query($wpdb->prepare("DELETE FROM $table WHERE kind=%s AND id<%d", $kind, $oldest)); }

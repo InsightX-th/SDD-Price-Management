@@ -9,11 +9,16 @@ if (!defined('SDD_CF_API_TOKEN')) { define('SDD_CF_API_TOKEN','fixture-not-a-rea
 if (!defined('SDD_CF_LIVE_VERIFIED')) { define('SDD_CF_LIVE_VERIFIED',true); }
 $failures=[];$checks=0;
 $check=static function(bool $ok,string $label)use(&$failures,&$checks):void{$checks++;echo ($ok?'PASS ':'FAIL ').$label."\n";if(!$ok)$failures[]=$label;};
-$original=[];foreach(['sdd_settings','sdd_cache_settings','sdd_cf_connection','sdd_cf_verification_failure','sdd_cache_settings_audit','sdd_cache_worker_at','sdd_cache_throttle_until','sdd_cache_pause_reason','woocommerce_shop_page_id','woocommerce_cart_page_id','permalink_structure'] as $key){$original[$key]=get_option($key,null);}
+$original=[];foreach(['sdd_settings','sdd_cache_settings','sdd_cf_connection','sdd_cf_verification_failure','sdd_cache_settings_audit','sdd_cache_worker_at','sdd_cache_throttle_until','sdd_cache_pause_reason','sdd_cf_probe_after','woocommerce_shop_page_id','woocommerce_cart_page_id','permalink_structure'] as $key){$original[$key]=get_option($key,null);}
 $products=[];$posts=[];$opids=[];$start=null;
 $home=static fn($url)=>preg_replace('#^https?://[^/]+#','https://sdd-cache.test',$url);add_filter('home_url',$home);
 $httpCalls=[];$httpMode='success';$duringHTTP=null;
 $http=static function($pre,$args,$url)use(&$httpCalls,&$httpMode,&$duringHTTP){
+ if (($args['method']??'GET')==='GET') {
+  if ($httpMode==='403') return ['headers'=>[],'body'=>wp_json_encode(['success'=>false]),'response'=>['code'=>403]];
+  $result=str_contains($url,'/tokens/verify')?['status'=>'active']:['name'=>'sdd-cache.test','status'=>'active','plan'=>['name'=>'Pro']];
+  return ['headers'=>[],'body'=>wp_json_encode(['success'=>true,'result'=>$result]),'response'=>['code'=>200]];
+ }
  if(!str_starts_with($url,'https://api.cloudflare.com/client/v4/zones/'))return new WP_Error('fixture_network_disabled');
  $httpCalls[]=json_decode($args['body']??'{}',true);
  if($duringHTTP){$callback=$duringHTTP;$duringHTTP=null;$callback();}
@@ -153,7 +158,11 @@ try{
  $check(!is_wp_error($sync)&&isset($sync['cache_updates']->{(string)$pid}),'existing heartbeat includes scoped batch cache status');
  $manager=wp_insert_user(['user_login'=>'sdd-cache-fixture-'.wp_generate_password(8,false),'user_pass'=>wp_generate_password(),'role'=>'shop_manager']);
  wp_set_current_user((int)$manager);
- $check(is_wp_error(CachePurge::saveSettings($settings))&&is_wp_error(CachePurge::retry($authId)),'shop manager cannot configure Cloudflare or replay jobs');
+ $check(current_user_can('sdd_manage_cache')&&!is_wp_error(CachePurge::saveSettings($settings)),'shop manager has equal cache configuration capability');
+ $managerTest=CloudflareClient::testConnection(['zone_id'=>str_repeat('a',32),'api_token'=>'fixture-manager-token']);
+ $managerConfirm=CloudflareClient::purgeAll(['hostname'=>'incorrect.example']);
+ $check(!is_wp_error($managerTest)&&$managerTest['token_active']&&is_wp_error($managerConfirm)&&$managerConfirm->get_error_code()==='invalid_confirmation','shop manager can check token and access zone purge confirmation');
+
  wp_set_current_user((int)$admin[0]);require_once ABSPATH.'wp-admin/includes/user.php';wp_delete_user($manager);
  $entry=SystemLogs::parseLine(gmdate('c').' WARNING cache_purge_failure');
  $check($entry&&$entry['event']==='cache_purge_failure','cache errors are readable through the existing sanitized technical log viewer');
@@ -185,7 +194,7 @@ try{
  finally { remove_filter('query',$busyProduct); }
  $recoverable=Bulk::status($preview['operation_id']);
  $check(is_wp_error($blockedBulk)&&$blockedBulk->get_error_code()==='lock_timeout'&&$recoverable['pending']===1&&$recoverable['unknown']===0,'bulk pre-write lock timeout leaves the original item pending');
- $bulk=Bulk::execute($preview['operation_id'],['confirmation_hash'=>$preview['payload_hash'],'acknowledgements'=>['price_change']]);$bulkJob=$latest($pid);
+ $bulk=Bulk::execute($preview['operation_id'],['confirmation_hash'=>$preview['payload_hash'],'acknowledgements'=>['price_change']]);if(is_wp_error($bulk))throw new RuntimeException('Bulk fixture execution: '.$bulk->get_error_code().' '.$bulk->get_error_message());$bulkJob=$latest($pid);
  $check(!is_wp_error($bulk)&&$bulk['status']==='completed'&&$job($bulkJob)['source']==='bulk_action'&&($bulk['cache_updates']['pending']??0)===1,'bulk execution creates outbox through the writer');$run($bulkJob);
  $event=(string)$bulk['items'][0]['result']['event_id'];$rollback=Bulk::rollbackPreview($event,[]);
  if(is_wp_error($rollback))throw new RuntimeException('Rollback fixture preview: '.$rollback->get_error_message());
@@ -234,6 +243,13 @@ try{
  $againConnection=CloudflareClient::connect(['zone_id'=>str_repeat('a',32),'api_token'=>'']);$check(!is_wp_error($againConnection),'blank token preserves the saved secret during connection recheck');
  $httpMode='403';$beforeConnection=get_option('sdd_cf_connection');$failedConnection=CloudflareClient::connect(['zone_id'=>str_repeat('b',32),'api_token'=>'invalid-fixture-connection-token']);
  $check(is_wp_error($failedConnection)&&get_option('sdd_cf_connection')===$beforeConnection,'failed connection cannot replace working credentials');$httpMode='success';
+ // Full-zone purge records only work visible before the request, even when a price changes during HTTP.
+ $settings['dry_run']=false;$settings['capture_enabled']=true;$settings['dispatch_enabled']=false;update_option('sdd_cache_settings',$settings,false);
+ delete_option('sdd_cf_probe_after');delete_option('sdd_cache_throttle_until');
+ [$oldWrite]=$write($pid,'11700');$oldJob=$latest($pid);
+ $duringHTTP=static function()use($write,$pid){$write($pid,'11800');};
+ $result=CloudflareClient::purgeAll(['hostname'=>'sdd-cache.test']);$newJob=$latest($pid);
+ $check(!is_wp_error($result)&&$result['ok']&&$job($oldJob)['status']==='accepted'&&$newJob>$oldJob&&$job($newJob)['status']==='pending','zone purge covers old work and preserves concurrently created work');
  wp_set_current_user(0);$check(is_wp_error(CloudflareClient::connect(['zone_id'=>str_repeat('a',32),'api_token'=>$newToken])),'connection management rejects unauthenticated users');wp_set_current_user((int)$admin[0]);
  echo "$checks checks executed\n";
 }finally{

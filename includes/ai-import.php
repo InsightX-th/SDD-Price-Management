@@ -1,0 +1,262 @@
+<?php
+declare(strict_types=1);
+namespace SDD;
+
+require_once __DIR__.'/ai-client.php';
+require_once __DIR__.'/ai-documents.php';
+require_once __DIR__.'/ai-prices.php';
+
+final class AIImport {
+    private const WORK='sdd_ai_process_page';
+    private static function table():string {global $wpdb;return $wpdb->prefix.'sdd_ai_import';}
+    public static function boot():void {
+        add_action('rest_api_init',[self::class,'routes']);
+        add_action(self::WORK,[self::class,'work']);
+        add_action('sdd_ai_cleanup',[self::class,'cleanup']);
+        add_action('admin_init',static function(){
+            if (current_user_can('manage_options')) self::install();
+        });
+    }
+    public static function install():void {
+        global $wpdb;
+        if (get_option('sdd_ai_schema')!=='1') {
+            $table=self::table();
+            $ok=$wpdb->query("CREATE TABLE IF NOT EXISTS $table (
+                job char(36) NOT NULL, slot varchar(80) NOT NULL, actor bigint unsigned NOT NULL,
+                expires bigint unsigned NOT NULL, payload longtext NOT NULL,
+                PRIMARY KEY(job,slot), KEY expiry(expires), KEY owner(actor,slot,expires)
+            ) ENGINE=InnoDB ".$wpdb->get_charset_collate());
+            if ($ok===false) return;
+            update_option('sdd_ai_schema','1',false);
+        }
+        if (!wp_next_scheduled('sdd_ai_cleanup')) wp_schedule_event(time()+300,'hourly','sdd_ai_cleanup');
+    }
+    public static function cleanup():void {
+        global $wpdb;
+        $wpdb->query($wpdb->prepare('DELETE FROM '.self::table().' WHERE expires<=%d',time()));
+    }
+    private static function store(array $job,string $slot,array $data):void {
+        global $wpdb;
+        $json=wp_json_encode($data,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+        $expires=str_starts_with($slot,'audit-')?time()+90*DAY_IN_SECONDS:$job['expires'];
+        if (!$json||$wpdb->replace(self::table(),['job'=>$job['id'],'slot'=>$slot,'actor'=>$job['actor'],'expires'=>$expires,'payload'=>$json])===false) throw new \RuntimeException('บันทึกร่างไม่สำเร็จ');
+    }
+    private static function read(string $id,string $slot='draft',bool $worker=false):array {
+        global $wpdb;
+        $sql=$wpdb->prepare('SELECT payload FROM '.self::table().' WHERE job=%s AND slot=%s AND expires>%d',$id,$slot,time());
+        if (!$worker) $sql.=$wpdb->prepare(' AND actor=%d',get_current_user_id());
+        $data=json_decode((string)$wpdb->get_var($sql),true);
+        if (!is_array($data)) throw new \RuntimeException('ไม่พบงานหรือหมดอายุแล้ว');
+        return $data;
+    }
+    private static function save(array &$job):void {
+        $job['revision']++;
+        self::store($job,'draft',$job);
+        self::store($job,'summary',array_intersect_key($job,array_flip(['id','mode','expires','revision','state','name','done'])));
+    }
+    private static function locked(string $id,callable $run):mixed {
+        global $wpdb;
+        $lock='sdd-ai-'.md5(DB_NAME.$wpdb->prefix.$id);
+        if ((int)$wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s,0)',$lock))!==1) throw new \RuntimeException('มีงานกำลังทำอยู่ กรุณาลองใหม่');
+        try {return $run();} finally {$wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)',$lock));}
+    }
+    private static function enqueue(string $id,int $delay=0):void {
+        if (function_exists('as_schedule_single_action')) {
+            if (as_schedule_single_action(time()+$delay,self::WORK,[$id],'sdd-ai')) return;
+        }
+        wp_schedule_single_event(time()+$delay,self::WORK,[$id]);
+    }
+    private static function start(array $in):array {
+        global $wpdb;
+        if (!AIClient::settings()['enabled']||!AIClient::settings()['has_key']) throw new \RuntimeException('เปิดใช้งาน AI และกรอก Key ในการตั้งค่าก่อน');
+        $mode=$in['mode']??'';
+        if (!in_array($mode,['regular','temporary','permanent'],true)) throw new \RuntimeException('เลือกประเภทการปรับราคา');
+        $hash=$in['hash']??'';
+        if (!preg_match('/^[a-f0-9]{64}$/D',$hash)) throw new \RuntimeException('รหัสเอกสารไม่ถูกต้อง');
+        if (empty($in['repeat']) && $wpdb->get_var($wpdb->prepare("SELECT job FROM ".self::table()." WHERE actor=%d AND slot=%s AND expires>%d LIMIT 1",get_current_user_id(),'hash-'.$hash,time()))) throw new \RuntimeException('พบไฟล์ชุดเดิมในงานร่าง เลือกเปิดงานเดิมหรือยืนยันอัปโหลดซ้ำ');
+        $job=['id'=>wp_generate_uuid4(),'actor'=>get_current_user_id(),'mode'=>$mode,'expires'=>time()+7*DAY_IN_SECONDS,
+            'name'=>sanitize_file_name($in['name']??''),'state'=>'upload','done'=>0,'revision'=>0,'pages'=>[],'rows'=>[],'files'=>[],'size'=>0,
+            'ocr'=>AIClient::settings()['ocr'],'destination'=>self::destination(),'hash'=>$hash];
+        self::save($job);
+        return $job;
+    }
+    private static function destination():string {
+        $s=AIClient::settings();
+        return hash('sha256',$s['url'].'|'.$s['model']);
+    }
+    private static function upload(array &$job,array $file,array $form):void {
+        $path=$file['tmp_name']??'';
+        if ($job['state']!=='upload'||!is_uploaded_file($path)||!empty($file['error'])||filesize($path)>20*MB_IN_BYTES) throw new \RuntimeException('อัปโหลดไม่สำเร็จ โปรดตรวจขนาดไฟล์และข้อจำกัด PHP');
+        $index=(int)($form['fileIndex']??0);
+        $name=sanitize_file_name($form['original']??$file['name']);
+        $job['files'][$index]=$name;
+        $job['size']+=filesize($path);
+        if (count($job['files'])>10||$job['size']>50*MB_IN_BYTES) throw new \RuntimeException('เกิน 10 ไฟล์หรือ 50 MB');
+        $count=0;
+        foreach(AIDocuments::pages($path,$file['name']) as $page) {
+            $n=count($job['pages']);
+            if ($n>=50) throw new \RuntimeException('เกิน 50 หน้า กรุณาแบ่งงาน');
+            $job['pages'][]=['name'=>$name,'index'=>$index,'number'=>(int)($form['page']??1)+$count++,'state'=>'pending'];
+            if (!empty($job['ocr']) && isset($page['image'])) {
+                $text=trim((string)($form['ocr']??''));
+                if (strlen($text)>60000||!mb_check_encoding($text,'UTF-8')) throw new \RuntimeException('ข้อความ OCR เกิน 60 KB หรือรูปแบบไม่ถูกต้อง');
+                $page['ocr']=$text;
+            }
+            self::store($job,'page-'.$n,$page);
+        }
+        if (!$count) throw new \RuntimeException('ไม่มีข้อมูลในไฟล์');
+    }
+    public static function work(string $id):void {
+        $actor=get_current_user_id();
+        try {
+            self::locked('worker',static function()use($id){
+                $job=self::read($id,'draft',true);
+                if ($job['state']!=='running') return;
+                wp_set_current_user($job['actor']);
+                $i=$job['done']; $page=$job['pages'][$i]; $message='';
+                try {
+                    if (!TemporarySales::canImport()||$job['destination']!==self::destination()) throw new \RuntimeException('สิทธิ์หรือปลายทางเปลี่ยน กรุณาสร้างงานใหม่');
+                    $src=self::read($id,'page-'.$i);
+                    $input=isset($src['image'])?'':wp_json_encode($src,JSON_UNESCAPED_UNICODE);
+                    $image=$src['image']??null;
+                    if (isset($src['ocr'])) {
+                        $image=null;
+                        $input="OCR text, lines numbered from 1:\n";
+                        foreach(explode("\n",$src['ocr']) as $num=>$line) $input.=($num+1).' | '.$line."\n";
+                    }
+                    $items=($src['ocr']??null)===''?[]:AIClient::extract($input,$image,$job['mode']);
+                    if (count($items)+count($job['rows'])>500) throw new \RuntimeException('เกิน 500 รายการ กรุณาแบ่งเอกสาร');
+                    $rows=[];
+                    foreach($items as $item) $rows[]=AIPrices::row($item,$src,$i);
+                    $page['state']=$items?'ok':'empty';
+                    $page['count']=count($rows);
+                    $job['rows']=array_merge($job['rows'],$rows);
+                } catch (\Throwable $e) {
+                    $page['state']='error';
+                    $message=$e instanceof \RuntimeException?$e->getMessage():'อ่านหน้านี้ไม่สำเร็จ';
+                }
+                // A deletion or cancellation may happen while the model is responding.
+                // Check and save under the same per-job lock used by those actions.
+                self::locked($id,static function()use($id,$job,$i,$page,$message){
+                    if (self::read($id)['revision']!==$job['revision']) return;
+                    unset($page['error']);
+                    if ($page['state']==='error') $page['error']=$message;
+                    $job['pages'][$i]=$page;
+                    $job['done']++;
+                    while(isset($job['pages'][$job['done']])&&$job['pages'][$job['done']]['state']!=='pending') $job['done']++;
+                    if ($job['done']>=count($job['pages'])) $job['state']='review';
+                    self::save($job);
+                    if ($job['state']==='running') self::enqueue($id);
+                });
+            });
+        } catch (\RuntimeException $e) {
+            if (str_contains($e->getMessage(),'กำลังทำ')) self::enqueue($id,15);
+        } finally {wp_set_current_user($actor);}
+    }
+    private static function deleteJobs(array $ids):array {
+        global $wpdb;
+        if (!$ids||count($ids)>100) throw new \RuntimeException('เลือกงานที่ต้องการลบ 1–100 งาน');
+        $deleted=[];$failed=[];
+        foreach ($ids as $id) {
+            if (!is_string($id)||!wp_is_uuid($id,4)) throw new \RuntimeException('รหัสงานไม่ถูกต้อง');
+        }
+        foreach (array_unique($ids) as $id) {
+            try {
+                self::locked($id,static function()use($wpdb,$id){
+                    $job=self::read($id);
+                    foreach ($job['rows'] as $row) {
+                        if (in_array($row['state'],['writing','undoing'],true)) {
+                            throw new \RuntimeException('ตรวจผลบันทึกหรือย้อนกลับให้เสร็จก่อนลบงาน');
+                        }
+                    }
+                    // Keep the existing price audit records for their normal retention period.
+                    $sql=$wpdb->prepare("DELETE FROM ".self::table()." WHERE job=%s AND actor=%d AND slot NOT LIKE %s",
+                        $id,get_current_user_id(),'audit-%');
+                    if ($wpdb->query($sql)===false) throw new \RuntimeException('ลบงานไม่สำเร็จ');
+                    if (function_exists('as_unschedule_all_actions')) as_unschedule_all_actions(self::WORK,[$id],'sdd-ai');
+                    wp_clear_scheduled_hook(self::WORK,[$id]);
+                });
+                $deleted[]=$id;
+            } catch (\RuntimeException $e) {
+                $failed[]=['id'=>$id,'message'=>$e->getMessage()];
+            }
+        }
+        return compact('deleted','failed');
+    }
+    public static function routes():void {
+        $base='ai/imports/(?P<job>[a-f0-9-]{36})';
+        foreach(['ai/settings'=>['GET','POST'],'ai/test'=>['POST'],'ai/imports'=>['GET','POST'],'ai/imports/delete'=>['POST'],'ai/find'=>['GET'],
+            $base=>['GET'],$base.'/pages/(?P<page>\d+)'=>['GET'],$base.'/rows/(?P<row>\d+)'=>['POST'],
+            $base.'/(?P<action>upload|run|retry|cancel|confirm|rollback|resume|dates)'=>['POST']] as $route=>$methods) {
+            register_rest_route('sdd/v1','/'.$route,['methods'=>$methods,
+                'permission_callback'=>static function($r)use($route){
+                    $admin=in_array($route,['ai/settings','ai/test'],true);
+                    $p=API::permission($r,$admin?'manage_options':'sdd_bulk_edit');
+                    return is_wp_error($p)?$p:($admin||TemporarySales::canImport());
+                },'callback'=>[self::class,'handle']]);
+        }
+    }
+    public static function handle(\WP_REST_Request $r):mixed {
+        global $wpdb;
+        try {
+            $path=$r->get_route();$post=$r->get_method()==='POST';$in=$r->get_json_params()?:[];
+            $params=$r->get_url_params();
+            if ($path==='/sdd/v1/ai/settings') return $post?AIClient::save($in):AIClient::settings();
+            if ($path==='/sdd/v1/ai/test') return self::locked('worker',fn()=>AIClient::test($in['test']??'',(string)($in['text']??'')));
+            if ($path==='/sdd/v1/ai/find') return AIPrices::search((string)$r->get_param('q'),(int)$r->get_param('page'));
+            if ($path==='/sdd/v1/ai/imports/delete') return self::deleteJobs(is_array($in['ids']??null)?$in['ids']:[]);
+            if ($path==='/sdd/v1/ai/imports') {
+                if ($post) return self::start($in);
+                $list=$wpdb->get_col($wpdb->prepare("SELECT payload FROM ".self::table()." WHERE slot='summary' AND actor=%d AND expires>%d ORDER BY expires DESC LIMIT 100",get_current_user_id(),time()));
+                return ['jobs'=>array_map(fn($v)=>json_decode($v,true),$list),'ocr'=>AIClient::settings()['ocr'],'enabled'=>AIClient::settings()['enabled']];
+            }
+            $id=$params['job'];
+            if (!$post) return self::read($id,isset($params['page'])?'page-'.(int)$params['page']:'draft');
+            return self::locked($id,static function()use($r,$id,$params,$in){
+                $job=self::read($id);$action=$params['action']??'row';
+                if ($action==='upload') {
+                    self::upload($job,$r->get_file_params()['file']??[],$r->get_body_params());
+                } else {
+                    if (($in['revision']??null)!==$job['revision']) throw new \RuntimeException('มีการเปลี่ยนแปลง กรุณาเปิดงานล่าสุด');
+                    if ($action==='resume'&&$job['state']==='running') {self::enqueue($id);return $job;}
+                    if ($action==='cancel'&&$job['state']!=='review') {
+                        $job['state']='cancelled';
+                        self::save($job);
+                        return $job;
+                    }
+                    elseif ($action==='run'&&$job['pages']&&$job['state']==='upload') {
+                        self::store($job,'hash-'.$job['hash'],['id'=>$id]);
+                        $job['state']='running';
+                    } elseif ($job['state']==='review') {
+                        $i=(int)($params['row']??$in['index']??-1);
+                        if ($action==='dates' && $job['mode']==='temporary' && isset($job['rows'][$i])) {
+                            $from=$job['rows'][$i];
+                            if (!$from['start']||!$from['end']) throw new \RuntimeException('ต้องเลือกวันเริ่มและวันจบก่อน');
+                            foreach ($job['rows'] as &$target) {
+                                if ($target['state']!=='draft'||$job['pages'][$target['page']]['index']!==$job['pages'][$from['page']]['index']) continue;
+                                if (!$target['start']&&!$target['end']) {
+                                    $target['start']=$from['start'];$target['end']=$from['end'];
+                                    $target['warning'].=' ใช้วันที่ร่วมจากแถว '.($i+1);
+                                }
+                            }
+                            unset($target);
+                        } elseif ($action==='retry'&&in_array($job['pages'][$i]['state']??'',['error','empty'],true)) {
+                            $job['pages'][$i]['state']='pending';$job['done']=$i;$job['state']='running';
+                        } elseif (!isset($job['rows'][$i])) throw new \RuntimeException('ไม่พบรายการ');
+                        elseif ($action==='row') AIPrices::edit($job,$i,$in);
+                        elseif (in_array($action,['confirm','rollback'],true)&&($in['confirmed']??null)===true) {
+                            $undo=$action==='rollback';
+                            AIPrices::apply($job,$i,$undo,static function()use(&$job){self::save($job);});
+                            $row=$job['rows'][$i];
+                            self::store($job,'audit-'.$i.'-'.$job['revision'],['product'=>$row['product'],'mode'=>$job['mode'],'actor'=>$job['actor'],'time'=>time(),'page'=>$row['page'],'ai'=>$row['ai'],'price'=>$row['price'],'kind'=>$row['kind'],'originalKind'=>$row['originalKind']??null,'before'=>$row['base']??null,'operation'=>$row['op']??null,'undo'=>$row['undo']??null,'state'=>$row['state']]);
+                        } else throw new \RuntimeException('คำสั่งไม่ถูกต้อง');
+                    } else throw new \RuntimeException('สถานะงานเปลี่ยนแล้ว');
+                }
+                self::save($job);
+                if ($job['state']==='running') self::enqueue($id);
+                return $job;
+            });
+        } catch (\RuntimeException $e) {return API::error('ai_import',$e->getMessage(),409);}
+        catch (\Throwable $e) {return API::error('ai_failed','ไม่สามารถดำเนินการได้ ตรวจรูปแบบข้อมูลและสถานะงาน',400);}
+    }
+}

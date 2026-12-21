@@ -347,7 +347,7 @@ final class TemporarySales {
         return '(^|[^a-z0-9])'.implode('[[:space:]-]*', $parts).'([^a-z0-9]|$)';
     }
 
-    private static function modelMatches(string $name): array {
+    public static function modelMatches(string $name): array {
         if (!$pattern = self::modelPattern($name)) { return []; }
         global $wpdb;
         return Catalog::matchingAccessibleProducts($wpdb->prepare('LOWER(p.post_title) REGEXP %s',$pattern),true);
@@ -617,20 +617,7 @@ final class TemporarySales {
     }
 
     public static function importPreview(\WP_REST_Request $request): array|\WP_Error {
-        if (!self::canImport()) { return API::error('forbidden', 'ไม่มีสิทธิ์นำเข้าโปร', 403); }
-        if (!Schema::ready()) { return API::error('schema_unavailable', 'ระบบตั้งโปรยังไม่พร้อม', 503); }
-        $file = $request->get_file_params()['file'] ?? [];
-        if (($file['error'] ?? null) !== UPLOAD_ERR_OK || !is_string($file['tmp_name'] ?? null)
-            || !is_uploaded_file($file['tmp_name']) || ($file['size'] ?? 0) > 262144) {
-            return API::error('invalid_csv', 'เลือกไฟล์ CSV ขนาดไม่เกิน 256 KB', 400);
-        }
-        $content = file_get_contents($file['tmp_name'], false, null, 0, 262145);
-        if (!is_string($content) || strlen($content) > 262144 || !preg_match('//u', $content) || str_contains($content, "\0")) {
-            return API::error('invalid_csv', 'บันทึกไฟล์เป็น CSV UTF-8 แล้วลองอีกครั้ง', 400);
-        }
-        $mode = $request->get_body_params()['mode'] ?? 'temporary';
-        if (!in_array($mode,['temporary','permanent'],true)) { return API::error('invalid_mode','เลือกประเภทโปรอีกครั้ง',400); }
-        return self::previewCsv($content,$mode);
+        return API::error('csv_import_retired','ยกเลิกการนำเข้าโปรจาก CSV แบบเดิมแล้ว กรุณาใช้ AI Price Import',410);
     }
 
     private static function previewCsv(string $content, string $mode = 'temporary'): array|\WP_Error {

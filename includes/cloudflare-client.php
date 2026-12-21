@@ -23,6 +23,7 @@ final class CloudflareClient {
         $failure = $matches ? self::verificationFailure($saved) : null;
         return [
             'zone_id' => $zone,
+            'zone_name' => (string)($saved['zone_name']??''), 'plan'=>(string)($saved['plan']??''),
             'has_token' => $hasToken,
             'verified_at' => $matches ? gmdate('c', $saved['verified_at']) : null,
             'verification_state' => $matches && !$failure ? 'verified' : ($hasToken ? 'recheck_required' : 'unconfigured'),
@@ -70,8 +71,37 @@ final class CloudflareClient {
         };
         return API::error('connection_failed', $message, $status, ['cloudflare_code'=>$code]);
     }
+    /** Read-only verification; no purge or credential write. */
+    public static function testConnection(mixed $in): array|\WP_Error {
+        if (!current_user_can('sdd_manage_cache') && !current_user_can('manage_options')) return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403);
+        if (!is_array($in)||!is_string($in['zone_id']??null)||!is_string($in['api_token']??null)
+            ||!preg_match('/^[a-f0-9]{32}$/D',trim($in['zone_id']))) return API::error('invalid_connection','ตรวจ Zone ID และ API Token',400);
+        $zone=trim($in['zone_id']); $token=trim($in['api_token']) ?: self::token();
+        if (strlen($token)<10||strlen($token)>4096||preg_match('/[^\x21-\x7e]/',$token)) return API::error('invalid_token','กรอก API Token',400);
+        $read=static function(string $path)use($token) {
+            $response=wp_remote_get('https://api.cloudflare.com/client/v4'.$path,[
+                'timeout'=>12,'redirection'=>0,'sslverify'=>true,'headers'=>['Authorization'=>'Bearer '.$token,'Accept'=>'application/json'],
+                'limit_response_size'=>65536]);
+            if (is_wp_error($response)) return self::connectionError('network');
+            $status=(int)wp_remote_retrieve_response_code($response);
+            $body=json_decode(wp_remote_retrieve_body($response),true);
+            if ($status!==200 || !is_array($body) || empty($body['success'])) return self::connectionError('cloudflare_'.$status);
+            return $body['result']??[];
+        };
+        $result=$read('/zones/'.$zone);
+        if (is_wp_error($result)) return $result;
+        $name=strtolower((string)($result['name']??''));
+        $host=strtolower((string)wp_parse_url(home_url('/'),PHP_URL_HOST));
+        $matches=$name!=='' && ($host===$name || str_ends_with($host,'.'.$name));
+        if (!$matches || ($result['status']??'')!=='active') return API::error('zone_mismatch','Zone ต้องตรงกับโดเมนเว็บไซต์ที่เปิดใช้งาน',409);
+        $account=$result['account']['id']??'';
+        $path=str_starts_with($token,'cfat_') && preg_match('/^[a-f0-9]{32}$/D',$account)?'/accounts/'.$account.'/tokens/verify':'/user/tokens/verify';
+        $verification=$read($path);
+        return ['ok'=>true,'zone'=>$name,'plan'=>(string)($result['plan']['name']??''),'token_active'=>!is_wp_error($verification)&&($verification['status']??'')==='active','purge_verified'=>false];
+    }
+
     public static function connect(mixed $in): array|\WP_Error {
-        if (!current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
+        if (!current_user_can('sdd_manage_cache') && !current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
         if (!is_array($in)||array_diff(array_keys($in),['zone_id','api_token'])||!is_string($in['zone_id']??null)||!is_string($in['api_token']??null)||!preg_match('/^[a-f0-9]{32}$/D',trim($in['zone_id']))) { return API::error('invalid_connection','ตรวจ Zone ID และ API Token อีกครั้ง',400); }
         $zone=trim($in['zone_id']);$token=trim($in['api_token']);
         if ($token==='') { $token=self::token(); }
@@ -81,6 +111,11 @@ final class CloudflareClient {
             return API::error('cache_zone_has_pending_jobs', 'ยังเปลี่ยน Zone ID ไม่ได้ เพราะมีงานอัปเดตราคาที่ส่งจริงค้างอยู่ ให้จัดการงานเดิมก่อน', 409);
         }
         $previouslyVerified = (array)get_option('sdd_cf_connection', []);
+        $details=[];
+        if (function_exists('wp_remote_get')) {
+            $details=self::testConnection(['zone_id'=>$zone,'api_token'=>$token]);
+            if (is_wp_error($details)) return $details;
+        }
         $home = home_url('/');
         $environment = wp_get_environment_type();
         // Nonexistent, single public URL: verify purge permission without clearing live product pages.
@@ -98,7 +133,7 @@ final class CloudflareClient {
         if (CachePurge::zoneChangeBlocked($zone)) {
             return API::error('cache_zone_has_pending_jobs', 'ยังเปลี่ยน Zone ID ไม่ได้ เพราะมีงานอัปเดตราคาที่ส่งจริงค้างอยู่ ให้จัดการงานเดิมก่อน', 409);
         }
-        $saved=['zone'=>$zone,'cipher'=>base64_encode($cipher),'iv'=>base64_encode($iv),'tag'=>base64_encode($tag),'verified'=>hash('sha256',$zone.':'.$token),'home'=>$home,'environment'=>$environment,'verified_at'=>time(),'verification_id'=>wp_generate_uuid4()];
+        $saved=['zone'=>$zone,'cipher'=>base64_encode($cipher),'iv'=>base64_encode($iv),'tag'=>base64_encode($tag),'verified'=>hash('sha256',$zone.':'.$token),'home'=>$home,'environment'=>$environment,'verified_at'=>time(),'verification_id'=>wp_generate_uuid4(),'zone_name'=>$details['zone']??'','plan'=>$details['plan']??''];
         update_option('sdd_cf_connection',$saved,false);
         if (get_option('sdd_cf_connection')!==$saved) { return API::error('connection_save_failed','ตรวจการเชื่อมต่อแล้ว แต่บันทึกไม่ได้ กรุณาลองใหม่',503); }
         return ['ok'=>true,'connection'=>self::connection()];
@@ -129,7 +164,7 @@ final class CloudflareClient {
         return ['ok'=>true,'permanent'=>false,'code'=>'','retry_after'=>0];
     }
     public static function probeProduct(int $id, ?string $confirmedUrl = null): array|\WP_Error {
-        if (!current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
+        if (!current_user_can('sdd_manage_cache') && !current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
         $product = wc_get_product($id);
         if ($product && $product->is_type('variation')) { $product = wc_get_product($product->get_parent_id()); }
         $url = $product ? get_permalink($product->get_id()) : false;
@@ -145,7 +180,7 @@ final class CloudflareClient {
     }
 
     public static function purgeAll(mixed $input): array|\WP_Error {
-        if (!current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
+        if (!current_user_can('sdd_manage_cache') && !current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
         $site = wp_parse_url(home_url('/'));
         if (!is_array($input) || array_keys($input)!==['hostname'] || !is_string($input['hostname'])
             || empty($site['host']) || trim($input['hostname'])!==$site['host']) {
@@ -157,7 +192,7 @@ final class CloudflareClient {
 
     private static function manualPurge(array $payload, string $origin, int $cooldown): array|\WP_Error {
         global $wpdb;
-        $lock = 'sdd:cf:probe:' . substr(hash('sha256', DB_NAME . ':' . $wpdb->prefix), 0, 36);
+        $lock = 'sdd:cf:' . substr(hash('sha256', DB_NAME . ':' . $wpdb->prefix), 0, 40);
         if ((string)$wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s,0)', $lock)) !== '1') {
             return API::error('probe_busy','กำลังส่งคำขอ Purge จากหน้าจัดการ กรุณารอผลก่อน',409);
         }
@@ -167,6 +202,7 @@ final class CloudflareClient {
             if (!preg_match('/^[a-f0-9]{32}$/D',$zone) || $token === '') {
                 return API::error('probe_not_configured','ตั้งค่า Zone ID และ API Token ของ Cloudflare ก่อนทดสอบ',409);
             }
+            if (CachePurge::settings()['dry_run']) { return API::error('dry_run','อยู่ในโหมดทดลอง กรุณาเปิดโหมดส่งจริงก่อนดำเนินการ',409); }
             if ($origin==='purge_all' && !CachePurge::liveVerified()) {
                 return API::error('live_not_verified','ตรวจการเชื่อมต่อ Cloudflare ก่อนล้างแคชทั้ง Zone',409);
             }
@@ -175,12 +211,28 @@ final class CloudflareClient {
             if (!update_option('sdd_cf_probe_after',time()+$cooldown,false)) {
                 return API::error('probe_unavailable','ยังเริ่มทดสอบ Purge ไม่ได้ กรุณาลองใหม่ภายหลัง',503);
             }
-            $result = self::request($zone,$token,$payload,$origin,[]);
+            $covered=$origin==='purge_all'?CachePurge::zoneCoverage($zone):[];
+            $verified=(array)get_option('sdd_cf_connection',[]);
+            $result = self::request($zone,$token,$payload,$origin,$covered);
+            if (in_array($result['code'],['cloudflare_401','cloudflare_403','cloudflare_404'],true)) {
+                self::invalidateVerification($verified,$zone,$token,$result['code']);
+                $settings=CachePurge::settings();$settings['dispatch_enabled']=false;
+                update_option('sdd_cache_settings',$settings,false);
+                update_option('sdd_cache_pause_reason',$result['code'],false);
+            }
+            if ($origin==='purge_all' && $result['ok']) {
+                $count=CachePurge::acknowledgeZoneCoverage($covered);
+                if ($count === false) return API::error('coverage_unconfirmed','Cloudflare รับคำขอแล้ว แต่ยังยืนยันสถานะคิวไม่ได้ ตรวจประวัติก่อนส่งซ้ำ',409);
+                $result['covered_jobs']=$count;
+                if (class_exists(CacheBacklog::class)) CacheBacklog::settleCoveredRun();
+            }
             update_option('sdd_cf_probe_after',time()+max($cooldown,(int)$result['retry_after']),false);
             if ($result['code']==='debug_unavailable') {
                 return API::error('debug_unavailable','เริ่มบันทึกประวัติไม่ได้ กรุณาตรวจสถานะ Debug ก่อนล้างแคชทั้ง Zone',503);
             }
-            return ['ok'=>$result['ok'],'http_status'=>$result['http_status'],'code'=>$result['code']];
+            return ['ok'=>$result['ok'],'http_status'=>$result['http_status'],'code'=>$result['code'],'covered_jobs'=>$result['covered_jobs']??0];
+        } catch (\Throwable) {
+            return API::error('purge_unconfirmed','ยังยืนยันผลการส่งไม่ได้ ตรวจประวัติก่อนลองอีกครั้ง',409);
         } finally {
             $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
         }

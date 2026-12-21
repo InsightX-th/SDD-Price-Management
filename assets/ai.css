@@ -1,0 +1,369 @@
+.sdd-app .sdd-ai-link {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  padding: 10px 14px;
+  border: 1px solid #abcaef;
+  border-radius: 7px;
+  background: #eff6ff;
+  color: #145bc9;
+  white-space: nowrap;
+}
+.sdd-app.sdd-ai {
+  background: #f2f6fa;
+  color: #223954;
+  min-height: 95vh;
+  font:
+    15px/1.55 system-ui,
+    sans-serif;
+}
+.sdd-ai > header {
+  background: #fff;
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 18px 4%;
+  border-bottom: 1px solid #d6e0ec;
+}
+.sdd-ai main {
+  max-width: 1550px;
+  margin: auto;
+  padding: 26px 4% 50px;
+}
+.sdd-ai h1,
+.sdd-ai h2 {
+  color: #162f4d;
+  font-size: 26px;
+  line-height: 1.4;
+  font-weight: 700;
+  margin: 0 0 16px;
+}
+.sdd-ai h2 {
+  font-size: 19px;
+}
+.sdd-ai a,
+.sdd-ai summary {
+  color: #145bc9;
+  cursor: pointer;
+  text-decoration: none;
+  font-weight: 600;
+}
+.ai-grow {
+  flex: 1;
+}
+.ai-steps,
+.ai-bar,
+.ai-test {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 10px 0;
+}
+.ai-steps {
+  color: #556a80;
+  margin-bottom: 24px;
+  gap: 26px;
+}
+.ai-steps span {
+  border-bottom: 3px solid transparent;
+  padding: 6px 0;
+}
+.ai-steps .ai-current {
+  color: #1258c0;
+  border-color: #1261de;
+  font-weight: 650;
+}
+.ai-settings,
+.ai-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(420px, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+.ai-card {
+  padding: 24px;
+  background: white;
+  border: 1px solid #d6e0ec;
+  border-radius: 14px;
+  box-shadow: 0 5px 15px #17345906;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  margin-bottom: 18px;
+}
+.ai-card label {
+  display: block;
+  font-weight: 600;
+  margin: 10px 0;
+}
+.sdd-ai .ai-card :is(input:not([type="checkbox"], [type="file"]), select) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid #b3c7df;
+  border-radius: 7px;
+  margin-top: 5px;
+  min-height: 41px;
+  padding: 6px 11px;
+  font: inherit;
+  font-weight: 400;
+  color: #183657;
+  background-color: #fff;
+}
+.sdd-ai .ai-card select {
+  padding-right: 28px;
+}
+.sdd-ai .ai-bar > select,
+.ai-bar > label {
+  flex: 1;
+  min-width: 100px;
+}
+.sdd-ai button {
+  font: inherit;
+  font-weight: 600;
+  border: 1px solid #bfd1e6;
+  background: #fff;
+  color: #1656ae;
+  padding: 8px 15px;
+  border-radius: 8px;
+  line-height: 1.45;
+}
+.sdd-ai button.sdd-primary {
+  background: #095bda;
+  color: white;
+  border-color: #095bda;
+}
+.sdd-ai button:hover:not(:disabled) {
+  background: #edf6ff;
+  color: #0647a7;
+}
+.sdd-ai button.ai-drop {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-direction: column;
+  border: 2px dashed #92b8ed;
+  background: #f5f9ff;
+  min-height: 220px;
+  width: 100%;
+}
+.ai-drop strong {
+  font-size: 20px;
+}
+.ai-drop small,
+.sdd-ai .ai-note {
+  color: #50657f;
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 9px 0;
+}
+.ai-test {
+  justify-content: space-between;
+  border-top: 1px solid #e3ebf4;
+  padding: 12px 0;
+}
+.sdd-ai .ai-error {
+  background: #fff3ef;
+  color: #a22c15;
+  padding: 10px 14px;
+  border-radius: 6px;
+}
+.ai-ok {
+  color: #12633c;
+}
+.ai-source {
+  position: sticky;
+  top: 8px;
+}
+.ai-paper,
+.ai-scroll,
+.ai-list {
+  overflow: auto;
+  max-height: 65vh;
+}
+.ai-paper {
+  background: #edf1f7;
+  padding: 8px;
+  min-height: 45vh;
+}
+.ai-paper img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.ai-paper mark {
+  position: absolute;
+  background: #ffdf393d;
+  outline: 2px solid #d68900;
+}
+.ai-hit {
+  background: #ffe892 !important;
+}
+.sdd-ai table {
+  border-collapse: collapse;
+  width: 100%;
+  background: white;
+}
+.sdd-ai th,
+.sdd-ai td {
+  padding: 9px;
+  text-align: left;
+  border: 1px solid #d6e0ec;
+  white-space: nowrap;
+}
+.ai-prices {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin: 18px 0;
+}
+.ai-value {
+  padding: 12px;
+  background: #f1f6fc;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.ai-value strong {
+  display: block;
+  font-size: 19px;
+}
+.sdd-ai .ai-card input.ai-price {
+  font-size: 25px !important;
+  font-weight: 650 !important;
+  text-align: right;
+  border-color: #1765da !important;
+}
+.sdd-ai .ai-list button {
+  display: grid;
+  grid-template-columns: 2fr 1fr 1fr;
+  text-align: left;
+  width: 100%;
+  margin: 4px 0;
+}
+.ai-list button[aria-pressed="true"] {
+  background: #eaf3ff;
+  border-color: #2873e6;
+}
+.sdd-ai progress {
+  display: block;
+  width: 100%;
+  margin: 20px 0;
+  accent-color: #155fcc;
+}
+@media (max-width: 950px) {
+  .ai-settings,
+  .ai-split {
+    display: block;
+  }
+  .ai-source {
+    position: relative;
+    top: auto;
+  }
+  .ai-paper {
+    min-height: 0;
+    max-height: 43vh;
+  }
+  .sdd-ai > header {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .ai-card {
+    padding: 14px;
+  }
+  .ai-steps {
+    gap: 10px;
+  }
+  .ai-value {
+    padding: 6px;
+  }
+  .ai-value strong {
+    font-size: 15px;
+  }
+}
+.ai-counts span {
+  background: #e4edf8;
+  color: #244a78;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 14px;
+}
+.ai-counts span:nth-child(3) {
+  background: #dff3e9;
+  color: #136443;
+}
+.ai-counts span:last-child {
+  background: #fff0d4;
+  color: #804c00;
+}
+.sdd-ai .ai-picker {
+  margin: 12px 0;
+  background: #f4f8ff;
+  border: 1px solid #bbd5fc;
+  border-radius: 12px;
+  padding: 12px 16px;
+}
+.ai-picker .ai-bar {
+  margin: 4px 0;
+  align-items: flex-end;
+}
+.ai-picker .ai-bar label {
+  margin: 0;
+}
+.ai-picker [role="status"] {
+  font-size: 14px;
+  color: #435c7a;
+  margin: 8px 0;
+}
+.ai-matches {
+  max-height: 320px;
+  overflow: auto;
+}
+.sdd-ai .ai-matches button {
+  width: 100%;
+  display: grid;
+  text-align: left;
+  gap: 3px;
+  margin: 5px 0;
+  white-space: normal;
+}
+.ai-matches span {
+  color: #425c77;
+  font-size: 14px;
+  font-weight: 400;
+}
+.ai-matches b {
+  justify-self: end;
+  font-size: 14px;
+}
+.sdd-ai .ai-job-check {
+  flex: 0 1 auto;
+  margin: 0;
+}
+.ai-job {
+  justify-content: flex-start;
+}
+.ai-job-info {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.sdd-ai button.ai-danger {
+  color: #a32220;
+  border-color: #e2b7b5;
+}
+.sdd-ai button.ai-danger:hover:not(:disabled) {
+  background: #fff0ed;
+  color: #90201d;
+}
+.sdd-ai button.ai-danger-primary {
+  background: #b42320;
+  border-color: #b42320;
+  color: #fff;
+}
+.ai-delete-confirm, .ai-kind-confirm {
+  padding: 12px;
+  background: #fff3ef;
+  border: 1px solid #e4b6a9;
+  border-radius: 8px;
+}
