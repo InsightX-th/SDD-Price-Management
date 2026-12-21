@@ -23,7 +23,7 @@ final class API {
         $cookie = wp_validate_auth_cookie('', 'logged_in');
         if (!$cookie || (int) $cookie !== get_current_user_id()) { return self::error('cookie_required', 'กรุณาเข้าสู่ระบบ WordPress', 401); }
         if (!wp_verify_nonce($r->get_header('X-WP-Nonce'), 'wp_rest')) { return self::error('rest_cookie_invalid_nonce', 'กรุณาเข้าสู่ระบบอีกครั้งหรือโหลด nonce ใหม่', 403); }
-        if (!current_user_can($cap)) { return self::error('forbidden', 'สิทธิ์ไม่เพียงพอ', 403); }
+        if (!current_user_can($cap) && !($cap === 'sdd_manage_cache' && current_user_can('manage_options'))) { return self::error('forbidden', 'สิทธิ์ไม่เพียงพอ', 403); }
         if (strlen((string) $r->get_body()) > 262144) { return self::error('body_too_large', 'คำขอมีขนาดใหญ่เกินไป', 413); }
         $write = $r->get_method() !== 'GET'; $key = 'sdd_rate_' . get_current_user_id() . '_' . ($write ? 'w' : 'r') . '_' . gmdate('YmdHi');
         $n = (int) get_transient($key); if ($n >= 120) { return self::error('rate_limited', 'คำขอถี่เกินไป กรุณารอหนึ่งนาที', 429, ['retry_after' => 60]); }
@@ -33,42 +33,45 @@ final class API {
         $routes = [
             ['/debug/rest', 'GET', static fn($r) => DebugHistory::listing('rest', $r->get_query_params()), 'sdd_view_system_logs'],
             ['/debug/rest', 'POST', static fn($r) => DebugHistory::setRest($r->get_json_params()), 'manage_options'],
-            ['/debug/cloudflare', 'GET', static fn($r) => DebugHistory::listing('cloudflare', $r->get_query_params()), 'manage_options'],
-            ['/debug/cloudflare-test/(?P<id>[1-9][0-9]{0,17})', 'GET', static fn($r) => CloudflareClient::probeProduct((int)$r->get_url_params()['id']), 'manage_options'],
+            ['/debug/cloudflare', 'GET', static fn($r) => DebugHistory::listing('cloudflare', $r->get_query_params()), 'sdd_manage_cache'],
+            ['/debug/cloudflare-test/(?P<id>[1-9][0-9]{0,17})', 'GET', static fn($r) => CloudflareClient::probeProduct((int)$r->get_url_params()['id']), 'sdd_manage_cache'],
             ['/debug/cloudflare-test/(?P<id>[1-9][0-9]{0,17})', 'POST', static function($r) {
                 $in = $r->get_json_params();
                 if (!is_array($in) || array_keys($in)!==['url'] || !is_string($in['url']) || strlen($in['url'])>2048) {
                     return self::error('invalid_input','ตรวจ URL ก่อนยืนยันการทดสอบ',400);
                 }
                 return CloudflareClient::probeProduct((int)$r->get_url_params()['id'],$in['url']);
-            }, 'manage_options'],
-            ['/debug/cloudflare-purge-all', 'POST', static fn($r) => CloudflareClient::purgeAll($r->get_json_params()), 'manage_options'],
-            ['/cache-connection', 'POST', static fn($r) => CloudflareClient::connect($r->get_json_params()), 'manage_options'],
-            ['/cache-backlog', 'GET', static fn() => CacheBacklog::status(), 'manage_options'],
-            ['/cache-backlog', 'POST', static fn($r) => CacheBacklog::command($r->get_json_params()), 'manage_options'],
-            ['/cache-settings', 'GET', static fn() => CachePurge::configResponse(), 'manage_options'],
-            ['/cache-settings', 'POST', static fn($r) => CachePurge::saveSettings($r->get_json_params()), 'manage_options'],
+            }, 'sdd_manage_cache'],
+            ['/debug/cloudflare-purge-all', 'POST', static fn($r) => CloudflareClient::purgeAll($r->get_json_params()), 'sdd_manage_cache'],
+            ['/cache-connection-test', 'POST', static fn($r) => CloudflareClient::testConnection($r->get_json_params()), 'sdd_manage_cache'],
+            ['/cache-connection', 'POST', static fn($r) => CachePurge::withDispatchLock(static fn()=>CloudflareClient::connect($r->get_json_params())), 'sdd_manage_cache'],
+            ['/cache-backlog', 'GET', static fn() => CacheBacklog::status(), 'sdd_manage_cache'],
+            ['/cache-backlog', 'POST', static fn($r) => CacheBacklog::command($r->get_json_params()), 'sdd_manage_cache'],
+            ['/cache-settings', 'GET', static fn() => CachePurge::configResponse(), 'sdd_manage_cache'],
+            ['/cache-settings', 'POST', static fn($r) => CachePurge::saveSettings($r->get_json_params()), 'sdd_manage_cache'],
             ['/cache-health', 'GET', static function($r) {
                 $query = $r->get_query_params();
                 $page = $query['page'] ?? '1';
                 $filter = $query['filter'] ?? 'all';
-                if (array_diff(array_keys($query), ['page', 'filter','job_id']) || !is_scalar($page) || !preg_match('/^[1-9][0-9]{0,5}$/D', (string)$page) || !is_string($filter) || !in_array($filter, ['all', 'attention', 'pending', 'accepted', 'retry_wait', 'simulated', 'closed'], true)) {
+                if (array_diff(array_keys($query), ['page', 'filter','job_id','q']) || !is_scalar($page) || !preg_match('/^[1-9][0-9]{0,5}$/D', (string)$page) || !is_string($filter) || !in_array($filter, ['all', 'attention', 'pending', 'accepted', 'retry_wait', 'simulated', 'closed'], true)) {
                     return self::error('invalid_query', 'ตรวจหน้ารายการและตัวกรองงานอีกครั้ง', 400);
                 }
+                $q = $query['q'] ?? '';
+                if (!is_string($q) || strlen($q)>200) { return self::error('invalid_query','คำค้นไม่ถูกต้อง',400); }
                 $job = $query['job_id'] ?? null;
                 if ($job !== null && (!is_scalar($job) || !preg_match('/^[1-9][0-9]{0,17}$/D',(string)$job))) {
                     return self::error('invalid_query','รหัสคิวไม่ถูกต้อง',400);
                 }
-                return $job === null ? CachePurge::health((int)$page, $filter) : CachePurge::health((int)$page, $filter, (int)$job);
-            }, 'manage_options'],
-            ['/cache-updates/(?P<id>[1-9][0-9]{0,17})/retry', 'POST', static fn($r) => CachePurge::retry((int)$r->get_url_params()['id']), 'manage_options'],
+                return CachePurge::health((int)$page, $filter, $job === null ? null : (int)$job, $q);
+            }, 'sdd_manage_cache'],
+            ['/cache-updates/(?P<id>[1-9][0-9]{0,17})/retry', 'POST', static fn($r) => CachePurge::retry((int)$r->get_url_params()['id']), 'sdd_manage_cache'],
             ['/cache-updates/(?P<id>[1-9][0-9]{0,17})/close', 'POST', static function($r) {
                 $input = $r->get_json_params();
                 if (!is_array($input) || array_keys($input) !== ['confirmed'] || $input['confirmed'] !== true) {
                     return self::error('confirmation_required', 'ยืนยันการปิดงานอัปเดตหน้าร้านก่อนดำเนินการ', 400);
                 }
                 return CachePurge::close((int)$r->get_url_params()['id']);
-            }, 'manage_options'],
+            }, 'sdd_manage_cache'],
             ['/cache-updates', 'GET', static function($r) {
                 $in=$r->get_query_params();
                 if (array_diff(array_keys($in),['ids']) || !is_string($in['ids']??null) || strlen($in['ids'])>2000 || !preg_match('/^[1-9][0-9]{0,17}(,[1-9][0-9]{0,17}){0,99}$/D',$in['ids'])) { return self::error('invalid_query','ระบุรหัสสินค้าไม่เกิน 100 รายการ',400); }

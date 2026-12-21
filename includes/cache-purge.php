@@ -48,7 +48,8 @@ final class CachePurge {
         };
     }
     public static function settings(): array {
-        return array_replace(['capture_enabled'=>false,'dispatch_enabled'=>false,'dry_run'=>true,'inventory_ack'=>false,'per_page'=>12,'devices'=>[],'extra_urls'=>[],'purge_page_urls'=>false], (array)get_option('sdd_cache_settings', []));
+        $saved=(array)get_option('sdd_cache_settings', []);
+        return array_replace(['purge_mode'=>!empty($saved['capture_enabled'])||!empty($saved['dispatch_enabled'])?'automatic':'hybrid','capture_enabled'=>false,'dispatch_enabled'=>false,'dry_run'=>true,'inventory_ack'=>false,'per_page'=>12,'devices'=>[],'extra_urls'=>[],'purge_page_urls'=>false], $saved);
     }
     public static function originError(array $settings): ?\WP_Error {
         if (!$settings['dry_run'] && wp_parse_url(home_url('/'), PHP_URL_SCHEME) !== 'https') {
@@ -102,21 +103,36 @@ final class CachePurge {
         finally { $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock)); }
     }
 
+    private static function autoFilter(array $settings,string $alias='j'): string {
+        if (!$settings['dispatch_enabled'] || $settings['purge_mode']==='manual') return ' AND 1=0';
+        $column=$alias===''?'source':$alias.'.source';
+        return $settings['purge_mode']==='hybrid'?" AND $column IN ('temporary_start','temporary_restore')":'';
+    }
+
+    private static function due(string $filter,string $targetFilter=''): ?int {
+        global $wpdb;
+        $j=CacheSchema::table('outbox');$t=CacheSchema::table('targets');
+        $value=$wpdb->get_var("SELECT MIN(due_at) FROM (SELECT MIN(j.lease_until) AS due_at FROM $j j WHERE j.enumerated=0 AND j.status IN ('pending','enumerating') $filter UNION ALL SELECT MIN(GREATEST(t.next_attempt_at,t.lease_until)) FROM $t t JOIN $j j ON j.id=t.outbox_id WHERE j.enumerated=1 AND j.status IN ('processing','retry_wait') AND t.status IN ('pending','processing','retry_wait') $filter $targetFilter) cache_due");
+        if ($wpdb->last_error) throw new \RuntimeException('queue_read');
+        return $value===null?null:(int)$value;
+    }
+
     /** Best effort only: exceptions here must never enter the committed writer's failure handler. */
     public static function kick(): void {
         try {
             if (!self::schedulerReady()) { return; }
-            $run = self::backlog();
-            $scoped = $run && CacheBacklog::open($run);
-            if ($scoped ? !CacheBacklog::active($run) : !self::settings()['dispatch_enabled']) { return; }
-            if (!CacheSchema::ready()) { return; }
-            global $wpdb;
-            $j=CacheSchema::table('outbox');$t=CacheSchema::table('targets');
-            $filter = $scoped ? CacheBacklog::filters($run, 'j') : '';
-            $targetFilter = $scoped ? ' AND '.CacheBacklog::urlTarget() : '';
-            $due=$wpdb->get_var("SELECT MIN(due_at) FROM (SELECT MIN(j.lease_until) AS due_at FROM $j j WHERE j.enumerated=0 AND j.status IN ('pending','enumerating') $filter UNION ALL SELECT MIN(GREATEST(t.next_attempt_at,t.lease_until)) FROM $t t JOIN $j j ON j.id=t.outbox_id WHERE j.enumerated=1 AND j.status IN ('processing','retry_wait') AND t.status IN ('pending','processing','retry_wait') $filter $targetFilter) cache_due");
-            if ($wpdb->last_error || ($due===null && !$scoped)) { return; }
-            $at=max(time()+5,(int)$due,(int)get_option('sdd_cache_throttle_until',0),$scoped?(int)$run['next_at']:0);
+            $run=self::backlog();$settings=self::settings();
+            if (!CacheSchema::ready()) return;
+            $scoped=$run&&CacheBacklog::open($run);
+            $legacy=$scoped&&($run['scope']??'url')==='url';
+            $due=$legacy?null:self::due(self::autoFilter($settings));
+            if ($scoped&&CacheBacklog::active($run)) {
+                $manual=self::due(CacheBacklog::filters($run,'j'),' AND '.CacheBacklog::targetFilter($run));
+                $manual=max((int)$manual,(int)$run['next_at']);
+                $due=$due===null?$manual:min($due,$manual);
+            }
+            if ($due===null) return;
+            $at=max(time()+5,$due,(int)get_option('sdd_cache_throttle_until',0));
             // A later retry must not delay a newly committed, earlier job. Ignore running actions.
             $pending=function_exists('as_get_scheduled_actions')?as_get_scheduled_actions(['hook'=>'sdd_cache_dispatch','group'=>'sdd-cache','status'=>'pending','date'=>$at,'date_compare'=>'<=','per_page'=>1],'ids'):[];
             if (!$pending) { as_schedule_single_action($at,'sdd_cache_dispatch',[],'sdd-cache'); }
@@ -169,7 +185,7 @@ final class CachePurge {
     private static function enumerate(array $settings, ?array $run = null): bool {
         global $wpdb; $jobs=CacheSchema::table('outbox'); $targets=CacheSchema::table('targets'); $now=time();
         self::progress('enumerate');
-        $filter = $run ? CacheBacklog::filters($run) : '';
+        $filter = $run ? CacheBacklog::filters($run) : self::autoFilter($settings,'');
         $job=$wpdb->get_row($wpdb->prepare("SELECT * FROM $jobs WHERE enumerated=0 AND status IN ('pending','enumerating') AND lease_until<=%d $filter ORDER BY id LIMIT 1",$now),ARRAY_A);
         if($wpdb->last_error){throw new \RuntimeException('enumeration_read');}
         if (!$job) { return false; }
@@ -231,7 +247,7 @@ final class CachePurge {
         try { $run = self::backlog(); }
         catch (\Throwable) { self::log('worker_failure'); return; }
         $scoped = $run && CacheBacklog::open($run);
-        if (($scoped ? !CacheBacklog::active($run) : !self::settings()['dispatch_enabled']) || !CacheSchema::ready()) { return; }
+        if ((!$scoped && !self::settings()['dispatch_enabled']) || !CacheSchema::ready()) { return; }
         // A connection-scoped lock bounds HTTP concurrency. No DB transaction is held during HTTP.
         global $wpdb; $lock = self::dispatchLock();
         if ((string)$wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s,0)',$lock))!=='1') { return; }
@@ -244,13 +260,15 @@ final class CachePurge {
         try {
             $settings = self::settings();
             $run = self::backlog();
-            $scoped = $run && CacheBacklog::open($run);
-            if ($scoped) {
-                if (!CacheBacklog::active($run) || !CacheBacklog::beginRound($run)) { return; }
-                $runId = $run['id'];
-                if (!CacheBacklog::compatible($run, $settings)) { $runError='connection'; return; }
-                if ($run['next_at']>time()) { self::progress('start',['state'=>'yielded']); return; }
-            } elseif (!$settings['dispatch_enabled']) { return; }
+            $scoped=$run&&CacheBacklog::open($run);
+            $legacy=$scoped&&($run['scope']??'url')==='url';
+            $autoDue=$legacy?null:self::due(self::autoFilter($settings));
+            if ($scoped && ($legacy || $autoDue===null || $autoDue>time())) {
+                if (!CacheBacklog::active($run) || !CacheBacklog::beginRound($run)) return;
+                $runId=$run['id'];
+                if (!CacheBacklog::compatible($run,$settings)) {$runError='connection';return;}
+                if ($run['next_at']>time()) {self::progress('start',['state'=>'yielded']);return;}
+            } elseif (!$settings['dispatch_enabled'] || $settings['purge_mode']==='manual') return;
             $zone = CloudflareClient::zone();
             update_option('sdd_cache_worker_at',time(),false);
             if ((int)get_option('sdd_cache_throttle_until',0)>time()) { self::progress('start',['state'=>'yielded']);return; }
@@ -260,7 +278,7 @@ final class CachePurge {
             self::progress('select', ['job_id'=>0, 'select_started_at'=>time()]);
             $j=CacheSchema::table('outbox');$t=CacheSchema::table('targets');$now=time();$token=wp_generate_uuid4();
             $selectStarted = microtime(true);
-            $filter = $runId ? CacheBacklog::filters($run, 'j').' AND '.CacheBacklog::urlTarget() : '';
+            $filter = $runId ? CacheBacklog::filters($run, 'j').' AND '.CacheBacklog::targetFilter($run) : self::autoFilter($settings);
             $limit = $runId ? CacheBacklog::URL_LIMIT : self::DISPATCH_LIMIT;
             $suppress = $wpdb->suppress_errors();
             try {
@@ -301,12 +319,30 @@ final class CachePurge {
                 }
                 // Files and prefixes are separate Cloudflare requests. A failed request may only affect its own targets.
                 $kind = $file['kind'] ?? 'file';
-                if ($runId && $kind!=='file') { continue; }
+                if ($runId && ($run['scope']??'url')==='url' && $kind!=='file') { continue; }
                 $payloadKind ??= $kind;
                 if (!$settings['dry_run'] && $kind !== $payloadKind) { continue; }
                 $claimed[]=$row;$files[$row['target_hash']]=$file;
             }
             if (!$claimed) { self::progress('finish', ['state'=>'completed', 'reason'=>'no_valid_targets']); return; }
+            // A new manual run may cover many products with the same cache key.
+            // Claim additional already-prepared references in this exact run, bounded
+            // independently of the number of distinct payloads sent to Cloudflare.
+            if ($runId && ($run['scope']??'url')==='all' && count($claimed)<200) {
+                $hashes=array_filter(array_keys($files),static fn($hash)=>preg_match('/^[a-f0-9]{64}$/D',(string)$hash));
+                if ($hashes) {
+                    $keys=implode(',',array_map(fn($hash)=>$wpdb->prepare('%s',$hash),$hashes));
+                    $seen=array_fill_keys(array_column($claimed,'id'),true);
+                    $exclude=implode(',',array_map('intval',array_keys($seen)));
+                    $extra=$wpdb->get_results($wpdb->prepare("SELECT t.*,j.mode,j.snapshot_json FROM $t t JOIN $j j ON j.id=t.outbox_id WHERE j.enumerated=1 AND j.status IN ('processing','retry_wait') AND t.status IN ('pending','retry_wait','processing') AND t.next_attempt_at<=%d AND t.lease_until<=%d AND t.target_hash IN ($keys) AND t.id NOT IN ($exclude) $filter ORDER BY t.id LIMIT %d",$now,$now,200-count($claimed)),ARRAY_A);
+                    if ($wpdb->last_error) throw new \RuntimeException('queue_read');
+                    foreach ($extra as $row) {
+                        $snapshot=json_decode($row['snapshot_json'],true);$file=json_decode($row['payload_json'],true);
+                        if (!is_array($snapshot)||!self::compatible($row,$snapshot,$settings)||!is_array($file)||!CacheURLs::validPayload($file,$settings['dry_run'])) continue;
+                        if (isset($files[$row['target_hash']]) && $files[$row['target_hash']]===$file) $claimed[]=$row;
+                    }
+                }
+            }
             // No target is claimed until enough time remains for the bounded HTTP call.
             if(microtime(true)+self::HTTP_RESERVE_SECONDS>=$deadline){self::progress('select_done',['state'=>'yielded','reason'=>'round_budget']);return;}
             self::progress('claim', ['claim_started_at'=>time()]);
@@ -387,19 +423,54 @@ final class CachePurge {
         return defined('SDD_CF_LIVE_VERIFIED') && SDD_CF_LIVE_VERIFIED === true
             && !in_array($reason, ['cloudflare_401','cloudflare_403','cloudflare_404'], true);
     }
+    /** Snapshot visible committed jobs before a zone-wide request. Caller owns dispatch lock. */
+    public static function zoneCoverage(string $zone): array {
+        if (!CacheSchema::ready()) throw new \RuntimeException('coverage_unavailable');
+        global $wpdb;
+        $jobs=CacheSchema::table('outbox');
+        $rows=$wpdb->get_results("SELECT id,snapshot_json FROM $jobs WHERE mode='live' AND status NOT IN ('accepted','simulated','closed')",ARRAY_A);
+        if ($wpdb->last_error) throw new \RuntimeException('coverage_read');
+        $ids=[];
+        foreach ($rows as $row) {
+            $snapshot=json_decode($row['snapshot_json'],true);
+            if (is_array($snapshot) && ($snapshot['zone']??'')===$zone && ($snapshot['home']??'')===home_url('/')) $ids[]=(int)$row['id'];
+        }
+        return $ids;
+    }
+
+    public static function acknowledgeZoneCoverage(array $ids): int|false {
+        if (!$ids) return 0;
+        global $wpdb;
+        $jobs=CacheSchema::table('outbox');$targets=CacheSchema::table('targets');$count=0;$now=time();
+        if ($wpdb->query('START TRANSACTION')===false) return false;
+        try {
+            foreach (array_chunk($ids,200) as $chunk) {
+                $in=implode(',',array_map('intval',$chunk));
+                if ($wpdb->query("UPDATE $targets SET status='accepted',accepted_at=$now,lease_token='',lease_until=0,error_code='covered_by_zone_purge' WHERE outbox_id IN ($in) AND status IN ('pending','processing','retry_wait','needs_attention')")===false) throw new \RuntimeException();
+                $n=$wpdb->query("UPDATE $jobs SET status='accepted',enumerated=1,updated_at=$now,lease_token='',lease_until=0,error_code='covered_by_zone_purge' WHERE id IN ($in) AND status NOT IN ('accepted','simulated','closed') AND mode='live'");
+                if ($n===false) throw new \RuntimeException();
+                $count+=$n;
+            }
+            if ($wpdb->query('COMMIT')===false) throw new \RuntimeException();
+            return $count;
+        } catch (\Throwable) {$wpdb->query('ROLLBACK');return false;}
+    }
+
     public static function configResponse(): array {
         return ['discovered_pages'=>CacheDiscovery::urls(self::settings()['dry_run']),'settings'=>self::settings(),'connection'=>CloudflareClient::connection(),'schema_ready'=>CacheSchema::ready(),'credentials_ready'=>CloudflareClient::configured(),'live_verified'=>self::liveVerified(),'scheduler_ready'=>self::schedulerReady(),'coverage'=>'sdd_only','last_settings_change'=>get_option('sdd_cache_settings_audit',null),'note'=>'ครอบคลุมการแก้ผ่าน SoundDD เท่านั้น การแก้จาก WooCommerce/import/ระบบอื่นต้องตรวจระบบล้างแคชเดิม'];
     }
     public static function saveSettings(mixed $in): array|\WP_Error {
-        if (!current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
+        if (!current_user_can('sdd_manage_cache') && !current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
         $previous = self::settings();
-        if (is_array($in)) { $in=array_replace(['inventory_ack'=>true,'per_page'=>12,'devices'=>[],'purge_page_urls'=>$previous['purge_page_urls']],$in); }
-        $keys=['capture_enabled','dispatch_enabled','dry_run','inventory_ack','per_page','devices','extra_urls','purge_page_urls'];
+        if (is_array($in)) { $in=array_replace(['inventory_ack'=>true,'per_page'=>12,'devices'=>[],'purge_page_urls'=>$previous['purge_page_urls'],'purge_mode'=>$previous['purge_mode']],$in); }
+        $keys=['purge_mode','capture_enabled','dispatch_enabled','dry_run','inventory_ack','per_page','devices','extra_urls','purge_page_urls'];
         if (!is_array($in)||array_diff(array_keys($in),$keys)||array_diff($keys,array_keys($in))) { return API::error('invalid_input','ข้อมูลตั้งค่าแคชไม่ครบ',400); }
+        if (!in_array($in['purge_mode'],['manual','hybrid','automatic'],true)) return API::error('invalid_input','เลือกโหมด Purge',400);
         foreach (['capture_enabled','dispatch_enabled','dry_run','inventory_ack','purge_page_urls'] as $key) { if (!is_bool($in[$key])) { return API::error('invalid_input','รูปแบบการตั้งค่าไม่ถูกต้อง',400); } }
         if (!is_int($in['per_page'])||$in['per_page']<1||$in['per_page']>100||!is_array($in['devices'])||!array_is_list($in['devices'])||count($in['devices'])>3||count(array_filter($in['devices'],'is_string'))!==count($in['devices'])||array_diff($in['devices'],['desktop','mobile','tablet'])||!is_array($in['extra_urls'])||!array_is_list($in['extra_urls'])||count($in['extra_urls'])>100) { return API::error('invalid_input','ตรวจจำนวนสินค้าต่อหน้าและประเภทอุปกรณ์',400); }
         foreach ($in['extra_urls'] as $url) { if (!is_string($url)||!CacheURLs::allowed($url,$in['dry_run'])) { return API::error('invalid_url','URL ต้องเป็นหน้าสาธารณะบนโดเมนเว็บไซต์นี้',400); } }
         $in['devices']=array_values(array_unique($in['devices']));sort($in['devices']);$in['extra_urls']=array_values(array_unique($in['extra_urls']));
+        if ($in['purge_mode']==='manual') $in['dispatch_enabled']=false;
         if (($in['capture_enabled']||$in['dispatch_enabled']) && (!CacheSchema::ready()||!$in['inventory_ack'])) { return API::error('cache_not_ready','ตรวจฐานข้อมูลและยืนยันรายการหน้าเว็บก่อนเปิดใช้',503); }
         if ($in['dispatch_enabled'] && !self::schedulerReady()) { return API::error('scheduler_unavailable','Action Scheduler ยังไม่พร้อม งานจะถูกเก็บไว้',503); }
         if ($in['dispatch_enabled'] || ($in['capture_enabled'] && !$previous['capture_enabled']) || ($in['capture_enabled'] && $previous['dry_run'])) {
@@ -421,7 +492,7 @@ final class CachePurge {
         $commit = static function () use ($in, $previous) {
             if (self::settings() !== $previous) { return API::error('settings_changed','การตั้งค่าเปลี่ยน กรุณารีเฟรชแล้วลองอีกครั้ง',409); }
             $run = self::backlog();
-            if ($run && CacheBacklog::open($run) && ($in['dispatch_enabled'] || $in['dry_run'])) {
+            if ($run && CacheBacklog::open($run) && (($run['scope']??'url')==='url' && $in['dispatch_enabled'] || $in['dry_run']!==$previous['dry_run'] || $in['purge_mode']!==$previous['purge_mode'])) {
                 return API::error('backlog_active','จบรอบทยอยส่งก่อนเปิดส่งอัตโนมัติหรือเปลี่ยนโหมด',409);
             }
             update_option('sdd_cache_settings',$in,false);
@@ -430,7 +501,7 @@ final class CachePurge {
             self::log('settings_changed_by_' . get_current_user_id());
             return true;
         };
-        try { $saved = class_exists(CacheBacklog::class) && ($in['dispatch_enabled'] || $in['dry_run']!==$previous['dry_run']) ? self::withDispatchLock($commit) : $commit(); }
+        try { $saved = class_exists(CacheBacklog::class) ? self::withDispatchLock($commit) : $commit(); }
         catch (\Throwable) { return API::error('settings_failed','บันทึกการตั้งค่าคิวไม่ได้',503); }
         if (is_wp_error($saved)) { return $saved; }
         self::schedule();self::kick();
@@ -455,18 +526,20 @@ final class CachePurge {
         if ($wpdb->last_error) { return $result; }
         foreach ($ids as $id) { $result[(string)$id]=['state'=>self::settings()['capture_enabled']?'idle':'disabled']; }
         if (!$groups) { return $result; }
-        $dispatchEnabled = self::settings()['dispatch_enabled'];
+        $currentSettings=self::settings();$dispatchEnabled=$currentSettings['dispatch_enabled'];
         $statusId = static fn(array $g) => (int)($g['error_job'] ?? ($dispatchEnabled ? ($g['processing_job'] ?? $g['retry_job']) : null) ?? $g['active_job'] ?? $g['latest']);
         $jobIds=array_values(array_unique(array_map($statusId,$groups)));$m=implode(',',array_fill(0,count($jobIds),'%d'));
-        $rows=$wpdb->get_results($wpdb->prepare("SELECT id,status,updated_at,mode FROM $j WHERE id IN ($m)",...$jobIds),OBJECT_K);
+        $rows=$wpdb->get_results($wpdb->prepare("SELECT id,status,updated_at,mode,source FROM $j WHERE id IN ($m)",...$jobIds),OBJECT_K);
         if ($wpdb->last_error) { foreach ($ids as $id) { $result[(string)$id]=['state'=>'unavailable']; }return $result; }
         foreach ($groups as $g) {
             $jobId = $statusId($g);
             $row=$rows[$jobId]??null;
             if (!$row) { continue; }
+            $manual=$currentSettings['purge_mode']==='manual'||($currentSettings['purge_mode']==='hybrid'&&!in_array($row->source??'',['temporary_start','temporary_restore'],true));
             $state = match (true) {
                 $row->status === 'needs_attention' => 'needs_attention',
                 (int)$g['pending'] === 0 => $row->status,
+                $manual => 'awaiting_manual',
                 !$dispatchEnabled => 'paused',
                 $row->status === 'processing' => 'processing',
                 $row->status === 'retry_wait' => 'retry_wait',
@@ -499,6 +572,8 @@ final class CachePurge {
         $queue = $wpdb->get_row("SELECT
             COUNT(*) AS total,
             SUM(status='accepted') AS accepted,
+            SUM(status IN ('enumerating','processing')) AS processing,
+            COUNT(DISTINCT CASE WHEN status NOT IN ('accepted','simulated','closed') THEN product_id END) AS pending_products,
             SUM(status='simulated') AS simulated,
             SUM(status='closed') AS closed,
             SUM(status='retry_wait') AS retry_wait,
@@ -521,6 +596,9 @@ final class CachePurge {
         $throttle = (int)get_option('sdd_cache_throttle_until', 0);
         $staleBefore = time() - 180;
         $stale = $dispatch && $due && max(min(array_map('intval', $due)), $throttle, $worker, (int)$queue['oldest_active']) < $staleBefore;
+        if ($settings['purge_mode']!=='automatic') {
+            try { $autoDue=self::due(self::autoFilter($settings));$stale=$autoDue!==null&&max($autoDue,$throttle,$worker)<$staleBefore; }catch (\Throwable) {$stale=false;}
+        }
         $available = $settings['capture_enabled'] || $dispatch || (int)$queue['pending'] > 0;
         $operationalState = match (true) {
             !$available => 'disabled',
@@ -563,7 +641,7 @@ final class CachePurge {
         $r=$wpdb->get_row($wpdb->prepare("SELECT COUNT(*) AS jobs,SUM(status NOT IN ('accepted','simulated','closed')) AS pending FROM ".CacheSchema::table('outbox')." WHERE operation_id IN ($marks)",...$operations),ARRAY_A);
         return $wpdb->last_error||!$r?['state'=>'unavailable','jobs'=>null,'pending'=>null]:['state'=>'available','jobs'=>(int)$r['jobs'],'pending'=>(int)$r['pending']];
     }
-    public static function health(int $page = 1, string $filter = 'all', ?int $jobId = null): array {
+    public static function health(int $page = 1, string $filter = 'all', ?int $jobId = null, string $search = ''): array {
         $filters = [
             'all' => '1=1',
             'attention' => "j.status='needs_attention'",
@@ -584,6 +662,10 @@ final class CachePurge {
         global $wpdb;
         $jobs = CacheSchema::table('outbox');
         $targets = CacheSchema::table('targets');
+        if ($search!=='') {
+            $like='%'.$wpdb->esc_like($search).'%';
+            $where.=$wpdb->prepare(" AND (CAST(j.id AS CHAR)=%s OR CAST(j.product_id AS CHAR)=%s OR EXISTS (SELECT 1 FROM $wpdb->posts p LEFT JOIN {$wpdb->prefix}wc_product_meta_lookup l ON l.product_id=p.ID WHERE p.ID IN (j.product_id,j.parent_id) AND (p.post_title LIKE %s OR l.sku LIKE %s)))",$search,$search,$like,$like);
+        }
         $total = (int)$wpdb->get_var("SELECT COUNT(*) FROM $jobs j WHERE $where");
         if ($wpdb->last_error) { $response['jobs_error'] = true; return $response; }
         $totalPages = (int)ceil($total / $perPage);
@@ -624,7 +706,7 @@ final class CachePurge {
         return $response;
     }
     public static function retry(int $id): array|\WP_Error {
-        if (!current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
+        if (!current_user_can('sdd_manage_cache') && !current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
         if (!CacheSchema::ready()) { return API::error('cache_unavailable','คิวไม่พร้อม',503); }
         global $wpdb;$j=CacheSchema::table('outbox');$t=CacheSchema::table('targets');
         $row=$wpdb->get_row($wpdb->prepare("SELECT * FROM $j WHERE id=%d",$id),ARRAY_A);
@@ -661,7 +743,7 @@ final class CachePurge {
         return ['ok'=>true,'job_id'=>(string)$id,'queued'=>true,'dispatch_enabled'=>self::settings()['dispatch_enabled']];
     }
     public static function close(int $id): array|\WP_Error {
-        if (!current_user_can('manage_options')) { return API::error('forbidden', 'สิทธิ์ไม่เพียงพอ', 403); }
+        if (!current_user_can('sdd_manage_cache') && !current_user_can('manage_options')) { return API::error('forbidden', 'สิทธิ์ไม่เพียงพอ', 403); }
         if (!CacheSchema::ready()) { return API::error('cache_unavailable', 'คิวไม่พร้อม', 503); }
         global $wpdb;
         $jobs = CacheSchema::table('outbox');

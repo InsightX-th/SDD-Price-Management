@@ -35,7 +35,7 @@ final class CacheBacklog {
     public static function filters(?array $run, string $alias = ''): string {
         if (!$run) { return ''; }
         $column = $alias === 'j' ? 'j.' : '';
-        return " AND {$column}id<=" . (int)$run['upper'] . " AND {$column}mode='live'";
+        return " AND {$column}id<=" . (int)$run['upper'] . " AND {$column}mode='" . (($run['mode']??'live')==='dry_run'?'dry_run':'live') . "'";
     }
 
     /** Only saved URL payloads belong to a paced run. Prefix coverage stays pending. */
@@ -43,17 +43,23 @@ final class CacheBacklog {
         return "(CASE WHEN JSON_VALID(t.payload_json) THEN JSON_EXTRACT(t.payload_json,'$.kind') IS NULL ELSE 0 END)";
     }
 
-    private static function hasUrlWork(): string {
+    public static function targetFilter(?array $run): string {
+        return ($run['scope']??'url')==='all' ? '1=1' : self::urlTarget();
+    }
+
+    private static function hasUrlWork(array $run): string {
         $targets = CacheSchema::table('targets');
-        $url = self::urlTarget();
+        $url = self::targetFilter($run);
         return "(j.enumerated=0 OR EXISTS (SELECT 1 FROM $targets t WHERE t.outbox_id=j.id
             AND t.status IN ('pending','processing','retry_wait') AND $url))";
     }
 
     public static function compatible(array $run, array $settings): bool {
-        return !$settings['dispatch_enabled'] && !$settings['dry_run'] && $run['zone'] === CloudflareClient::zone()
-            && $run['home'] === home_url('/') && CachePurge::liveVerified() && CloudflareClient::configured()
-            && !CachePurge::originError($settings);
+        $expanded=($run['scope']??'url')==='all';
+        if (!$expanded && ($settings['dispatch_enabled'] || $settings['dry_run'])) return false;
+        if ($expanded && (($run['mode']??'live') !== ($settings['dry_run']?'dry_run':'live'))) return false;
+        return $run['zone'] === CloudflareClient::zone() && $run['home'] === home_url('/')
+            && ($settings['dry_run'] || (CachePurge::liveVerified() && CloudflareClient::configured() && !CachePurge::originError($settings)));
     }
 
     public static function beginRound(array $run): bool {
@@ -102,7 +108,7 @@ final class CacheBacklog {
     private static function remaining(array $run): bool {
         global $wpdb;
         $jobs = CacheSchema::table('outbox');
-        $urlWork = self::hasUrlWork();
+        $urlWork = self::hasUrlWork($run);
         $found = $wpdb->get_var("SELECT 1 FROM $jobs j WHERE j.status IN ('pending','enumerating','processing','retry_wait') AND $urlWork" . self::filters($run,'j') . ' LIMIT 1');
         if ($wpdb->last_error) { throw new \RuntimeException('backlog_read'); }
         return $found !== null;
@@ -112,7 +118,7 @@ final class CacheBacklog {
         global $wpdb;
         $jobs = CacheSchema::table('outbox');
         $filter = self::filters($run, 'j');
-        $urlWork = self::hasUrlWork();
+        $urlWork = self::hasUrlWork($run);
         $counts = $wpdb->get_row("SELECT COUNT(CASE WHEN j.status IN ('pending','enumerating','processing') AND $urlWork THEN 1 END) AS ready,
              COUNT(CASE WHEN j.status='retry_wait' AND $urlWork THEN 1 END) AS waiting,
              COUNT(CASE WHEN j.status='needs_attention' THEN 1 END) AS attention,
@@ -122,15 +128,25 @@ final class CacheBacklog {
         $result = array_map('intval', $counts);
         if ($targets) {
             $table = CacheSchema::table('targets');
-            $url = self::urlTarget();
+            $url = self::targetFilter($run);
+            $exact=self::urlTarget();
             $prepared = $wpdb->get_row("SELECT COUNT(DISTINCT CASE WHEN $url THEN t.target_hash END) AS prepared_unique,
-                COUNT(DISTINCT CASE WHEN NOT $url THEN t.outbox_id END) AS jobs_with_other_targets
+                COUNT(DISTINCT CASE WHEN NOT $url THEN t.outbox_id END) AS jobs_with_other_targets,
+                COUNT(DISTINCT CASE WHEN $exact THEN t.target_hash END) AS prepared_urls,
+                COUNT(DISTINCT CASE WHEN NOT $exact THEN t.target_hash END) AS prepared_prefixes
                 FROM $jobs j JOIN $table t ON j.id=t.outbox_id AND t.status IN ('pending','processing','retry_wait')
                 WHERE j.status IN ('pending','enumerating','processing','retry_wait') $filter", ARRAY_A);
             if (!$prepared || $wpdb->last_error) { throw new \RuntimeException('backlog_read'); }
             $result += array_map('intval',$prepared);
         }
         return $result;
+    }
+
+    /** Called under the dispatch lock after an accepted zone purge. */
+    public static function settleCoveredRun(): void {
+        $run=self::state();
+        if (!self::open($run)||self::remaining($run)) return;
+        self::replace($run,array_replace($run,['state'=>'finished','reason'=>'urls_complete','worker_started_at'=>0,'reserved_in_round'=>false,'pause_after_request'=>false]));
     }
 
     public static function status(): array|\WP_Error {
@@ -140,7 +156,7 @@ final class CacheBacklog {
     }
 
     private static function response(?array $run, bool $includeCounts = true): array {
-        $status = $run ? array_intersect_key($run, array_flip(['id','upper','state','pace','reason','next_at','worker_started_at'])) : null;
+        $status = $run ? array_intersect_key($run, array_flip(['id','upper','state','pace','reason','next_at','worker_started_at','scope','mode'])) : null;
         if ($includeCounts && $status && self::open($run)) { $status['counts'] = self::totals($run); }
         $throttle = (int)get_option('sdd_cache_throttle_until', 0);
         if ($status) { $status['next_at'] = max($status['next_at'], $throttle); }
@@ -152,12 +168,12 @@ final class CacheBacklog {
     }
 
     public static function command(mixed $in): array|\WP_Error {
-        if (!current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
-        if (!is_array($in) || !is_string($in['action']??null) || array_diff(array_keys($in), ['action','id','pace'])) {
+        if (!current_user_can('sdd_manage_cache') && !current_user_can('manage_options')) { return API::error('forbidden','สิทธิ์ไม่เพียงพอ',403); }
+        if (!is_array($in) || !is_string($in['action']??null) || array_diff(array_keys($in), ['action','id','pace','scope'])) {
             return API::error('invalid_input','ตรวจข้อมูลการทยอยส่งอีกครั้ง',400);
         }
         $action = $in['action'];
-        if (!in_array($action, ['preview','start','pause','resume','stop'], true)
+        if ((isset($in['scope'])&&!in_array($in['scope'],['url','all'],true)) || !in_array($action, ['preview','start','pause','resume','stop'], true)
             || ($action!=='preview' && (!is_string($in['id']??null) || !preg_match('/^[a-f0-9-]{36}$/D',$in['id'])))
             || (in_array($action,['start','resume'],true) && !in_array($in['pace']??null,['once','continuous'],true))) {
             return API::error('invalid_input','ตรวจข้อมูลการทยอยส่งอีกครั้ง',400);
@@ -166,7 +182,11 @@ final class CacheBacklog {
             if ($action==='pause' || $action==='stop') { return self::pause($in['id'], $action==='stop'); }
             if (!CacheSchema::ready()) { return API::error('cache_unavailable','คิวไม่พร้อม',503); }
             $settings = CachePurge::settings();
-            $identity = ['home'=>home_url('/'), 'zone'=>CloudflareClient::zone()];
+            $identity = ['home'=>home_url('/'), 'zone'=>CloudflareClient::zone(),'scope'=>($in['scope']??'url')==='all'?'all':'url','mode'=>$settings['dry_run']?'dry_run':'live'];
+            if ($action!=='preview') {
+                $candidate=$action==='start'?get_transient('sdd_backlog_'.$in['id']):self::state();
+                if (is_array($candidate)) { $identity['scope']=$candidate['scope']??'url';$identity['mode']=$candidate['mode']??'live'; }
+            }
             if (!self::compatible($identity, $settings) || !CachePurge::schedulerReady()) {
                 return API::error('backlog_not_ready','พักการส่งอัตโนมัติและตรวจการเชื่อมต่อ Cloudflare ก่อนทยอยส่งงานค้าง',409);
             }

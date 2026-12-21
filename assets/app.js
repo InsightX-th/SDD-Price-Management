@@ -35,7 +35,7 @@ const cacheUpdates = new Map();
 function cacheUpdateText(update){
  const state=update?.state;
  if(!state||['idle','disabled'].includes(state))return '';
- return ({pending:'บันทึกแล้ว · กำลังอัปเดตราคาบนหน้าร้าน',enumerating:'บันทึกแล้ว · กำลังอัปเดตราคาบนหน้าร้าน',processing:'บันทึกแล้ว · กำลังอัปเดตราคาบนหน้าร้าน',retry_wait:'อัปเดตราคาบนหน้าร้านล่าช้า · ระบบจะลองใหม่',paused:'บันทึกราคาแล้ว · พักการส่งคำขอ',accepted:'Cloudflare รับคำขอให้อัปเดตราคาบนหน้าร้านแล้ว',simulated:'ทดลองขั้นตอนแล้ว · ยังไม่ได้อัปเดตบนเว็บไซต์จริง',needs_attention:'บันทึกราคาแล้ว · ต้องตรวจการอัปเดตหน้าร้าน',closed:'ปิดงานโดยผู้ดูแลแล้ว',unavailable:'ยังตรวจสถานะการอัปเดตราคาบนหน้าร้านไม่ได้'})[state]||'ยังตรวจสถานะการอัปเดตราคาบนหน้าร้านไม่ได้';
+ return ({pending:'บันทึกแล้ว · กำลังอัปเดตราคาบนหน้าร้าน',enumerating:'บันทึกแล้ว · กำลังอัปเดตราคาบนหน้าร้าน',processing:'บันทึกแล้ว · กำลังอัปเดตราคาบนหน้าร้าน',retry_wait:'อัปเดตราคาบนหน้าร้านล่าช้า · ระบบจะลองใหม่',paused:'บันทึกราคาแล้ว · พักการส่งคำขอ',awaiting_manual:'บันทึกราคาแล้ว · รอ Purge Changed Products',accepted:'Cloudflare รับคำขอให้อัปเดตราคาบนหน้าร้านแล้ว',simulated:'ทดลองขั้นตอนแล้ว · ยังไม่ได้อัปเดตบนเว็บไซต์จริง',needs_attention:'บันทึกราคาแล้ว · ต้องตรวจการอัปเดตหน้าร้าน',closed:'ปิดงานโดยผู้ดูแลแล้ว',unavailable:'ยังตรวจสถานะการอัปเดตราคาบนหน้าร้านไม่ได้'})[state]||'ยังตรวจสถานะการอัปเดตราคาบนหน้าร้านไม่ได้';
 }
 function markCachePending(id,noop=false){
  if(noop||!cfg.cacheCapture)return;
@@ -162,17 +162,17 @@ function cacheRemedy(code){
   replay_limit:'งานนี้ลองส่งครบจำนวนแล้ว ให้ผู้ดูแลตรวจสาเหตุ',
  })[code]||'ให้ผู้ดูแลตรวจสถานะระบบก่อนลองส่งอีกครั้ง';
 }
-function CacheBacklogPanel({enabled,busy,load,execute,run}){
+function CacheBacklogPanel({enabled,busy,load,execute,run,expanded=false}){
  const [preview,setPreview]=useState(null);
  const [pace,setPace]=useState('once');
  const active=run?.state==='running', paused=run?.state==='paused';
  const stateLabel=({
   running:run?.worker_started_at&&Date.now()/1000-run.worker_started_at>90?'รอบส่งยังไม่มีผลจบ':run?.next_at>Date.now()/1000?'รอรอบถัดไป':'กำลังทยอยส่ง',
-  paused:'พักการทยอยส่งแล้ว',finished:'จบรอบส่งเฉพาะ URL',stopped:'ยุติรอบนี้แล้ว',
+  paused:'พักการทยอยส่งแล้ว',finished:run?.scope==='all'?'จบรอบ Purge':'จบรอบส่งเฉพาะ URL',stopped:'ยุติรอบนี้แล้ว',
  })[run?.state];
  const reason=({
   single_round:'ครบหนึ่งคำขอแล้ว ตรวจผลก่อนส่งต่อ',manual:'ผู้ดูแลสั่งหยุดส่ง',
-  urls_complete:'ไม่มี URL ที่ส่งต่อได้ในรอบนี้ งานที่ต้องตรวจสอบและ Prefix ยังอยู่ในคิว',
+  urls_complete:run?.scope==='all'?'ไม่มีเป้าหมายที่ส่งต่อได้ในรอบนี้':'ไม่มี URL ที่ส่งต่อได้ในรอบนี้ งานที่ต้องตรวจสอบและ Prefix ยังอยู่ในคิว',
   interrupted:'รอบก่อนหน้าไม่บันทึกผลจบ ตรวจ Debug ก่อนส่งต่อ',
   queue_read:'อ่านคิวไม่สำเร็จ ตรวจ Debug ก่อนส่งต่อ',
   worker_failure:'ตัวส่งทำงานไม่จบ ตรวจ Debug ก่อนส่งต่อ',
@@ -189,15 +189,15 @@ function CacheBacklogPanel({enabled,busy,load,execute,run}){
    h('option',{value:'once'},'ส่งจริง 1 คำขอ'),h('option',{value:'continuous'},'ทยอยส่งต่อเนื่อง')));
  }
  async function openPreview(){
-  const result=await execute({action:'preview'});
-  if(result){setPace('once');setPreview(result);}
+  const result=await execute({action:'preview',...(expanded?{scope:'all'}:{})});
+  if(result){setPace(expanded?'continuous':'once');setPreview(result);}
  }
  async function start(){
   if(await execute({action:'start',id:preview.id,pace})){setPreview(null);await load();}
  }
  return h('section',{className:'sdd-cache-backlog','aria-label':'ทยอยส่งงานค้าง'},
-  h('h4',null,'ทยอยส่งงานค้าง'),
-  h('p',null,'ส่งเฉพาะเป้าหมายแบบ URL ในงานค้าง สูงสุด 10 เป้าหมายต่อคำขอ เว้นอย่างน้อย 1 นาทีระหว่างคำขอ'),
+  h('h4',null,expanded?'Purge Changed Products':'ทยอยส่งงานค้าง'),
+  h('p',null,expanded?'ส่ง URL และ Prefix ที่เกี่ยวข้องกับสินค้าที่เปลี่ยนแปลง สูงสุด 10 เป้าหมายต่อคำขอ':'ส่งเฉพาะเป้าหมายแบบ URL ในงานค้าง สูงสุด 10 เป้าหมายต่อคำขอ เว้นอย่างน้อย 1 นาทีระหว่างคำขอ'),
   run&&h('div',{role:'status'},
    h('strong',null,stateLabel),h('p',null,'ขอบเขตถึงงาน #'+run.upper+(reason?' · '+reason:'')),
    active&&run.next_at>Date.now()/1000&&h('p',null,'ส่งได้อีกครั้งหลัง '+displayDate(run.next_at)),
@@ -207,18 +207,19 @@ function CacheBacklogPanel({enabled,busy,load,execute,run}){
   paused&&h('div',{className:'sdd-actions'},cadence(),
    h('button',{type:'button',className:'sdd-primary',disabled:busy||!enabled,onClick:()=>execute({action:'resume',id:run.id,pace})},'ส่งต่อจากงานเดิม'),
    h('button',{type:'button',disabled:busy,onClick:()=>execute({action:'stop',id:run.id})},'จบรอบนี้และเก็บงานที่เหลือ')),
-  !active&&!enabled&&h('p',null,'การส่งจริงต้องพักการส่งอัตโนมัติและตรวจการเชื่อมต่อ Cloudflare ให้พร้อม'),
-  !active&&!paused&&!preview&&h('button',{type:'button',disabled:busy||!enabled,onClick:openPreview},'ตรวจงานก่อนทยอยส่ง'),
+  !active&&!enabled&&h('p',null,expanded?'ตรวจการเชื่อมต่อและสถานะคิวก่อนเริ่ม Purge':'การส่งจริงต้องพักการส่งอัตโนมัติและตรวจการเชื่อมต่อ Cloudflare ให้พร้อม'),
+  !active&&!paused&&!preview&&h('button',{type:'button',className:expanded?'sdd-primary':undefined,disabled:busy||!enabled,onClick:openPreview},expanded?'Purge Changed Products':'ตรวจงานก่อนทยอยส่ง'),
   !active&&!paused&&preview&&h('div',{className:'sdd-cache-backlog-preview'},
    h('strong',null,'งานที่จะพิจารณาถึง #'+preview.upper),scope(preview.counts),
-   h('p',null,'เป้าหมาย URL ที่เตรียมแล้วแบบไม่ซ้ำ '+preview.counts.prepared_unique.toLocaleString('th-TH')+' เป้าหมาย · ยังเตรียมไม่ครบ '+preview.counts.unprepared.toLocaleString('th-TH')+' งาน'),
-   h('p',null,'งานที่มีเป้าหมายอื่นที่เตรียมแล้ว เช่น Prefix '+(preview.counts.jobs_with_other_targets||0).toLocaleString('th-TH')+' งาน เป้าหมายเหล่านี้จะยังอยู่ในคิว'),
+   h('p',null,(expanded?'เป้าหมาย URL / Prefix ที่เตรียมแล้วแบบไม่ซ้ำ ':'เป้าหมาย URL ที่เตรียมแล้วแบบไม่ซ้ำ ')+preview.counts.prepared_unique.toLocaleString('th-TH')+' เป้าหมาย · ยังเตรียมไม่ครบ '+preview.counts.unprepared.toLocaleString('th-TH')+' งาน'),
+   expanded&&h('p',null,'URL '+(preview.counts.prepared_urls||0)+' · Prefix '+(preview.counts.prepared_prefixes||0)),
+   !expanded&&h('p',null,'งานที่มีเป้าหมายอื่นที่เตรียมแล้ว เช่น Prefix '+(preview.counts.jobs_with_other_targets||0).toLocaleString('th-TH')+' งาน เป้าหมายเหล่านี้จะยังอยู่ในคิว'),
    h('p',null,'งานที่ต้องตรวจสอบและงานใหม่หลังขอบเขตนี้จะรอไว้'),
    h('div',{className:'sdd-actions'},cadence(),
     h('button',{type:'button',className:'sdd-primary',disabled:busy||!enabled||preview.counts.ready+preview.counts.waiting===0,onClick:start},'ยืนยันทยอยส่ง'),
     h('button',{type:'button',disabled:busy,onClick:()=>setPreview(null)},'ปิดตัวอย่าง'))));
 }
-function CacheSettings({jobId}={}){
+function CacheSettings({jobId,redesign=false}={}){
  const [data,setData]=useState(null);
  const [draft,setDraft]=useState({});
  const [busy,setBusy]=useState('');
@@ -231,6 +232,9 @@ function CacheSettings({jobId}={}){
  const [filter,setFilter]=useState('all');
  const [job,setJob]=useState(jobId||'');
  const [backlogRun,setBacklogRun]=useState(null),[backlogBusy,setBacklogBusy]=useState(false),[backlogError,setBacklogError]=useState('');
+ const [tab,setTab]=useState(jobId?'queue':'overview'),[jobSearch,setJobSearch]=useState(''),[searchApplied,setSearchApplied]=useState(''),[selectedJobs,setSelectedJobs]=useState([]);
+ const [connectionCheck,setConnectionCheck]=useState(null);
+ const operation=useRef(false);
  const backlogCommandActive=useRef(false),backlogReadVersion=useRef(0);
  const connectionPanel=useRef(null);
  const openedJob=useRef(false),jobHeading=useRef(null);
@@ -247,6 +251,12 @@ function CacheSettings({jobId}={}){
   jobHeading.current?.scrollIntoView?.({block:'nearest'});
  },[data,job]);
  const backlogOpen=['running','paused'].includes(backlogRun?.state);
+ useEffect(()=>{
+  if(!redesign||tab==='history'||tab==='settings')return;
+  const timer=setInterval(()=>{if(!document.hidden&&!operation.current&&!backlogCommandActive.current){operation.current=true;read().catch(e=>{if(live.current)setError(e.message)}).finally(()=>{operation.current=false;});}},backlogRun?.state==='running'||data?.queue?.pending?15000:60000);
+  return()=>clearInterval(timer);
+ },[redesign,tab,backlogRun?.state,data?.queue?.pending,page,filter,job,searchApplied]);
+
  const backlogRunning=backlogRun?.state==='running';
  async function loadBacklog(){
   const readVersion=++backlogReadVersion.current;
@@ -287,17 +297,19 @@ function CacheSettings({jobId}={}){
  const zone=zoneDraft??data?.connection?.zone_id??'';
  const hasChanges=!!settings&&(Object.keys(draft).some(key=>draft[key]!==settings[key])||extraDraft!==null&&extraDraft!==settings.extra_urls.join('\n'));
 
- async function read(nextPage=page,nextFilter=filter,nextJob=job){
+ async function read(nextPage=page,nextFilter=filter,nextJob=job,nextSearch=searchApplied){
   const params=new URLSearchParams({page:nextPage,filter:nextFilter});
   if(nextJob)params.set('job_id',String(nextJob));
+  if(nextSearch)params.set('q',nextSearch);
   const result=await api('cache-health?'+params);
   if(!live.current)return;
   cfg.cacheCapture=result.settings.capture_enabled;
   setData(result);
   setPage(result.jobs_pagination?.page??nextPage);
-  setFilter(nextFilter);setJob(nextJob);
+  setFilter(nextFilter);setJob(nextJob);setSearchApplied(nextSearch);
  }
  async function run(action,perform,success=''){
+  if(operation.current)return;operation.current=true;
   setBusy(action);
   setError('');
   setMessage('');
@@ -307,6 +319,7 @@ function CacheSettings({jobId}={}){
   }catch(e){
    if(live.current)setError(e.message+(e.data?.request_id?' · '+e.data.request_id:''));
   }finally{
+   operation.current=false;
    if(live.current)setBusy('');
   }
  }
@@ -325,6 +338,7 @@ function CacheSettings({jobId}={}){
    dry_run:next.dry_run,
    extra_urls:next.extra_urls,
    purge_page_urls:next.purge_page_urls,
+   ...(redesign?{purge_mode:next.purge_mode||'hybrid',inventory_ack:next.inventory_ack??true,per_page:next.per_page||12,devices:next.devices||[]}:{}),
   });
   if(!live.current)return;
   cfg.cacheCapture=result.settings.capture_enabled;
@@ -339,13 +353,21 @@ function CacheSettings({jobId}={}){
   return run('save',()=>persist({...form,extra_urls:extraText.split('\n').map(value=>value.trim()).filter(Boolean)},true),'บันทึกการตั้งค่าแล้ว');
  }
  async function toggleDispatch(enabled){
-  if(enabled&&queue?.pending>0&&!await confirmChange('เปิดส่งอัตโนมัติให้คิวทั้งหมดหรือไม่? หากต้องการคุมอัตราส่ง ให้เลือกทยอยส่งงานค้าง',{title:'เปิดส่งอัตโนมัติ',confirmLabel:'ยืนยันเปิดส่งอัตโนมัติ'}))return;
+  if(enabled&&queue?.pending>0&&!await confirmChange(redesign?'เปิดการส่งตามโหมดที่บันทึกไว้หรือไม่?':'เปิดส่งอัตโนมัติให้คิวทั้งหมดหรือไม่? หากต้องการคุมอัตราส่ง ให้เลือกทยอยส่งงานค้าง',{title:'เปิดส่งอัตโนมัติ',confirmLabel:'ยืนยันเปิดส่งอัตโนมัติ'}))return;
   const success=enabled?'เปิดส่งคำขอแล้ว ดูผลการส่งได้จากคิวงาน':
    settings.capture_enabled?'พักส่งคำขอแล้ว ระบบยังเก็บงานจากการเปลี่ยนราคาใหม่':'พักส่งคำขอแล้ว รายการที่ค้างยังอยู่ในคิว';
   return run(enabled?'resume':'pause',()=>persist({...settings,dispatch_enabled:enabled}),success);
  }
- function connect(){
+ async function testConnection(){
+  return run('check-connection',async()=>{
+   const result=await api('cache-connection-test',{zone_id:zone.trim(),api_token:token});
+   setConnectionCheck(result);
+  },'ตรวจ Zone และ Token แบบอ่านข้อมูลแล้ว');
+ }
+ async function connect(){
+  if(redesign&&!await confirmChange('ส่งคำขอ Purge URL ทดสอบที่ไม่มีหน้าสินค้าจริง แล้วบันทึก Token หรือไม่?',{title:'ทดสอบสิทธิ์ Purge',confirmLabel:'ยืนยันส่งคำขอทดสอบ'}))return;
   return run('connect',async()=>{
+
    try{
     let result;
     try{
@@ -373,8 +395,8 @@ function CacheSettings({jobId}={}){
  }
  async function retryPage(){
   if(retryPageActive.current||busy)return;
-  const eligible=(data?.jobs||[]).filter(item=>['needs_attention','retry_wait'].includes(item.status)&&!item.retry_blocked).slice(0,25);
-  if(!eligible.length||!queue?.dispatch_enabled||!data.scheduler_ready||needsConnection)return;
+  const eligible=(data?.jobs||[]).filter(item=>['needs_attention','retry_wait'].includes(item.status)&&!item.retry_blocked&&(!redesign||selectedJobs.includes(item.id))).slice(0,25);
+  if(!eligible.length||(!redesign&&!queue?.dispatch_enabled)||!data.scheduler_ready||needsConnection)return;
   retryPageActive.current=true;
   try{
    const names=eligible.map(item=>'#'+item.id+' '+(item.product_name||'สินค้า #'+item.product_id)).join('\n');
@@ -409,12 +431,13 @@ function CacheSettings({jobId}={}){
   },'ปิดงานอัปเดตหน้าร้านแล้ว');
  }
  function showConnection(){
+  if(redesign){setTab('settings');return;}
   const panel=connectionPanel.current;
   if(!panel)return;
   panel.open=true;
   panel.querySelector('input')?.focus();
  }
- const refresh=(nextPage=page,nextFilter=filter)=>run('refresh',()=>read(nextPage,nextFilter));
+ const refresh=(nextPage=page,nextFilter=filter)=>{if(redesign&&(nextPage!==page||nextFilter!==filter))setSelectedJobs([]);return run('refresh',()=>read(nextPage,nextFilter));};
  const stale=!!queue?.worker_stale||!!settings?.dispatch_enabled&&!data?.scheduler_ready;
  let statusTitle='ปิดการอัปเดตอัตโนมัติ';
  let statusDetail='เปิดการอัปเดตเพื่อเก็บงานจากการเปลี่ยนราคาผ่าน SoundDD';
@@ -446,27 +469,36 @@ function CacheSettings({jobId}={}){
  }
  const pagination=data?.jobs_pagination;
  const jobs=data?.jobs||[];
- return h('section',{className:'sdd-setup-card sdd-cache-settings','aria-label':'การอัปเดตราคาหน้าร้าน'},
-  h('div',{className:'sdd-card-heading'},h('h3',null,'การอัปเดตราคาหน้าร้าน'),
+ return h('section',{className:'sdd-setup-card sdd-cache-settings'+(redesign?' sdd-cache-dashboard':''),'aria-label':redesign?'Cloudflare Purge Cache':'การอัปเดตราคาหน้าร้าน'},
+  h('div',{className:'sdd-card-heading'},h('h3',null,redesign?'Cloudflare Purge Cache':'การอัปเดตราคาหน้าร้าน'),
    h('button',{type:'button',onClick:()=>refresh(),disabled:!!busy},busy==='refresh'?'กำลังอ่านสถานะ…':'รีเฟรชสถานะ')),
   error&&h('p',{role:'alert',className:'sdd-error'},error),
   message&&h('p',{role:'status'},message),
-  h('div',{className:'sdd-cache-overview'},
+  redesign&&!data&&h('p',{role:'status'},busy?'กำลังโหลด Cloudflare…':'ยังอ่านข้อมูลไม่ได้'),
+  redesign&&h('div',{className:'sdd-cache-nav',role:'group','aria-label':'Cloudflare Purge Cache'},
+   [['overview','ภาพรวม'],['queue','คิวงาน'],['history','ประวัติ'],['settings','ตั้งค่า']].map(([id,label])=>h('button',{key:id,'aria-pressed':tab===id,onClick:()=>setTab(id)},label))),
+  redesign&&h('p',{className:'sdd-plan-help'},(data?.connection?.zone_name||cfg.homeUrl||'')+' · '+(data?.connection?.plan||'Cloudflare')+' · '+({hybrid:'Hybrid',manual:'Manual',automatic:'Automatic'}[settings?.purge_mode]||'Hybrid')),
+  (!redesign||tab==='overview')&&h('div',{className:'sdd-cache-overview'},
    h('div',{role:'status'},h('strong',null,statusTitle),statusDetail&&h('p',null,statusDetail)),statusAction),
-  h(CacheQueueSummary,{data:queue}),
-  backlogError&&h('p',{role:'alert',className:'sdd-error'},backlogError,' ',h('button',{type:'button',onClick:()=>{setBacklogError('');loadBacklog();}},'รีเฟรชสถานะทยอยส่ง')),
-  data?.schema_ready&&(!settings.dispatch_enabled||backlogOpen)&&h(CacheBacklogPanel,{
-   enabled:!busy&&!settings.dispatch_enabled&&!settings.dry_run&&data.scheduler_ready&&data.live_verified,
+  redesign&&tab==='overview'&&queue&&h('div',{className:'sdd-cache-kpis'},[['สินค้ารอ Purge',queue.pending_products??queue.pending],['กำลังดำเนินการ',queue.processing??0],['ต้องตรวจสอบ',queue.attention]].map(([label,value])=>h('div',{key:label},h('span',null,label),h('strong',null,value==null?'—':Number(value).toLocaleString('th-TH'))))),
+  !redesign&&h(CacheQueueSummary,{data:queue}),
+  (!redesign||tab==='overview')&&backlogError&&h('p',{role:'alert',className:'sdd-error'},backlogError,' ',h('button',{type:'button',onClick:()=>{setBacklogError('');loadBacklog();}},'รีเฟรชสถานะทยอยส่ง')),
+  (!redesign||tab==='overview')&&data?.schema_ready&&(redesign||!settings.dispatch_enabled||backlogOpen)&&h(CacheBacklogPanel,{
+   expanded:redesign,enabled:!busy&&data.scheduler_ready&&(redesign?(settings.dry_run||data.live_verified):!settings.dispatch_enabled&&!settings.dry_run&&data.live_verified),
    busy:backlogBusy,load:loadBacklog,execute:executeBacklog,run:backlogRun,
   }),
-  job&&h('div',{className:'sdd-import-actions'},h('strong',{tabIndex:-1,ref:jobHeading},'งานอัปเดตหน้าร้าน #'+job),h('button',{disabled:!!busy,onClick:()=>run('refresh',()=>read(1,'all',''))},'ดูคิวทั้งหมด')),
-  data&&h('section',{className:'sdd-cache-jobs','aria-label':'คิวอัปเดตหน้าร้าน'},
+  redesign&&tab==='overview'&&h(CloudflareZonePurge,{onResult:()=>refresh(),disabled:!!busy||!data?.live_verified||!!settings?.dry_run}),
+  redesign&&tab==='overview'&&h('details',{className:'sdd-cache-extra'},h('summary',null,'สรุปคิวและผลการส่งล่าสุด'),h(CacheQueueSummary,{data:queue})),
+  (!redesign||tab==='queue')&&job&&h('div',{className:'sdd-import-actions'},h('strong',{tabIndex:-1,ref:jobHeading},'งานอัปเดตหน้าร้าน #'+job),h('button',{disabled:!!busy,onClick:()=>run('refresh',()=>read(1,'all',''))},'ดูคิวทั้งหมด')),
+  (!redesign||tab==='queue')&&data&&h('section',{className:'sdd-cache-jobs','aria-label':'คิวอัปเดตหน้าร้าน'},
    h('div',{className:'sdd-card-heading'},h('h4',null,'คิวอัปเดตหน้าร้าน'),
     h('label',null,'แสดงงาน ',h('select',{value:filter,disabled:!!busy,onChange:e=>refresh(1,e.target.value)},
      h('option',{value:'all'},'ทั้งหมด'),h('option',{value:'accepted'},'Cloudflare รับครบแล้ว'),h('option',{value:'attention'},'ต้องตรวจสอบ'),h('option',{value:'pending'},'กำลังรอส่ง'),h('option',{value:'retry_wait'},'รอลองใหม่'),h('option',{value:'simulated'},'ทดลอง'),h('option',{value:'closed'},'ปิดโดยผู้ดูแล')))),
+   redesign&&h('form',{className:'sdd-audit-tools',onSubmit:e=>{e.preventDefault();setSelectedJobs([]);run('search',()=>read(1,filter,'',jobSearch.trim()));}},h('label',null,'ค้นหาสินค้า SKU หรือ Job ID',h('input',{type:'search',value:jobSearch,onChange:e=>setJobSearch(e.target.value)})),h('button',{type:'submit',disabled:!!busy},'ค้นหา')),
+   redesign&&h('label',null,h('input',{type:'checkbox',checked:jobs.some(j=>['needs_attention','retry_wait'].includes(j.status)&&!j.retry_blocked)&&jobs.filter(j=>['needs_attention','retry_wait'].includes(j.status)&&!j.retry_blocked).every(j=>selectedJobs.includes(j.id)),onChange:e=>setSelectedJobs(e.target.checked?jobs.filter(j=>['needs_attention','retry_wait'].includes(j.status)&&!j.retry_blocked).map(j=>j.id):[])}),' เลือกงานที่ลองใหม่ได้ในหน้านี้'),
    data.server_time&&h('p',{className:'sdd-plan-help'},'อ่านสถานะล่าสุด '+displayDate(data.server_time)),
    pagination&&h('p',{className:'sdd-plan-help'},'พบ '+pagination.total.toLocaleString('th-TH')+' งานในตัวกรองนี้ · หน้าละ '+pagination.per_page+' งาน'),
-   jobs.some(item=>['needs_attention','retry_wait'].includes(item.status)&&!item.retry_blocked)&&h('button',{type:'button',disabled:!!busy||!queue?.dispatch_enabled||!data.scheduler_ready||needsConnection,onClick:retryPage},busy==='retry-page'?'กำลังส่งเข้าคิว…':'ลองส่งงานที่มีปัญหาในหน้านี้'),
+   jobs.some(item=>['needs_attention','retry_wait'].includes(item.status)&&!item.retry_blocked)&&h('button',{type:'button',disabled:!!busy||(!redesign&&!queue?.dispatch_enabled)||!data.scheduler_ready||needsConnection||(redesign&&!selectedJobs.length),onClick:retryPage},busy==='retry-page'?'กำลังส่งเข้าคิว…':(redesign?'ลองส่งงานที่เลือก ('+selectedJobs.length+')':'ลองส่งงานที่มีปัญหาในหน้านี้')),
    queue?.oldest_at&&h('p',{className:'sdd-plan-help'},'งานที่ค้างนานที่สุดตั้งแต่ '+displayDate(queue.oldest_at)),
    queue?.next_retry_at&&queue.dispatch_enabled&&h('p',{className:'sdd-plan-help'},'รอบถัดไป '+displayDate(queue.next_retry_at)),
    data.jobs_error?h('p',{role:'alert',className:'sdd-error'},'อ่านรายการงานไม่ได้ กรุณารีเฟรชสถานะ'):
@@ -474,19 +506,20 @@ function CacheSettings({jobId}={}){
     const name=job.product_name||'สินค้า #'+job.product_id;
     const sku=job.sku;
     const permalink=job.permalink;
-    const canRetry=['needs_attention','retry_wait'].includes(job.status)&&queue?.dispatch_enabled&&!job.retry_blocked;
+    const canRetry=['needs_attention','retry_wait'].includes(job.status)&&(redesign||queue?.dispatch_enabled)&&!job.retry_blocked;
     const pausedJob=queue?.dispatch_enabled===false&&['pending','processing','enumerating','retry_wait'].includes(job.status);
     const canClose=job.can_close??(job.status==='needs_attention'||pausedJob);
     const issue=job.retry_blocked||job.error_code;
     const state=pausedJob?'paused':job.status;
     return h('li',{key:job.id},
      h('div',{className:'sdd-cache-job-info'},
+      redesign&&canRetry&&h('input',{type:'checkbox','aria-label':'เลือกงาน '+job.id,checked:selectedJobs.includes(job.id),onChange:e=>setSelectedJobs(prev=>e.target.checked?[...prev,job.id]:prev.filter(id=>id!==job.id))}),
       h('strong',null,name),sku&&h('small',null,'SKU '+sku),
       job.current_price!=null&&job.current_price!==''&&h('p',null,'ราคาปัจจุบันในระบบ ',h('strong',null,showValue(job.current_price,'sale_price')+' '+(cfg.currency==='THB'||!cfg.currency?'บาท':cfg.currency))),
       h('p',null,'บันทึกการเปลี่ยนแปลงแล้ว',job.created_at&&' · '+displayDate(job.created_at)),
       h('p',null,cacheUpdateText({state}).replace(/^บันทึก(?:ราคา)?แล้ว · /u,''),state==='accepted'&&(job.last_accepted_at||job.updated_at)&&' · '+displayDate(job.last_accepted_at||job.updated_at)),
       job.status==='retry_wait'&&job.next_retry_at&&h('p',null,'ลองอีกครั้ง '+displayDate(job.next_retry_at)),
-      issue&&h('p',{className:'sdd-cache-count-alert'},cacheRemedy(issue)),
+      issue&&h('p',{className:'sdd-cache-count-alert'},issue==='covered_by_zone_purge'?'ครอบคลุมโดย Purge Everything':cacheRemedy(issue)),
       h('details',{className:'sdd-cache-job-support'},h('summary',null,'ข้อมูลสำหรับผู้ดูแล'),h('code',null,'งาน #'+job.id,job.error_code&&' · '+job.error_code))),
      (permalink||canRetry||canClose)&&h('div',{className:'sdd-cache-job-actions'},
       permalink&&h('a',{href:permalink,target:'_blank',rel:'noopener noreferrer'},'เปิดดูหน้าสินค้า'),
@@ -497,9 +530,13 @@ function CacheSettings({jobId}={}){
     h('button',{type:'button',disabled:!!busy||page<=1,onClick:()=>refresh(page-1)},'ก่อนหน้า'),
     h('span',null,'หน้า '+page+' / '+pagination.total_pages),
     h('button',{type:'button',disabled:!!busy||page>=pagination.total_pages,onClick:()=>refresh(page+1)},'ถัดไป'))),
-  form&&h('fieldset',{disabled:!!busy,className:'sdd-cache-controls'},
-   h('label',{className:'sdd-cache-master-toggle'},h('input',{type:'checkbox',checked:form.capture_enabled,onChange:e=>setAutomatic(e.target.checked)}),' เปิดอัปเดตราคาหน้าร้านอัตโนมัติ'),
+  redesign&&tab==='history'&&h(DebugApiHistory,{kind:'cloudflare',embedded:true}),
+  (!redesign||tab==='settings')&&form&&h('fieldset',{disabled:!!busy,className:'sdd-cache-controls'},
+   redesign&&h('label',null,'โหมด Purge',h('select',{value:form.purge_mode||'hybrid',onChange:e=>change('purge_mode',e.target.value)},h('option',{value:'hybrid'},'Hybrid — โปรเริ่ม/จบอัตโนมัติ'),h('option',{value:'manual'},'Manual'),h('option',{value:'automatic'},'Automatic'))),
+   h('label',{className:'sdd-cache-master-toggle'},h('input',{type:'checkbox',checked:form.capture_enabled,onChange:e=>setAutomatic(e.target.checked)}),redesign?' เก็บงานเมื่อมีการเปลี่ยนราคา':' เปิดอัปเดตราคาหน้าร้านอัตโนมัติ'),
    h('p',{className:'sdd-plan-help'},'ปิดสวิตช์เพื่อหยุดรับงานใหม่ หรือใช้ปุ่มพักการส่งด้านบนเพื่อเก็บงานไว้ส่งภายหลัง'),
+   redesign&&h('label',null,h('input',{type:'checkbox',checked:form.inventory_ack,onChange:e=>change('inventory_ack',e.target.checked)}),' ตรวจสอบหน้าที่เกี่ยวข้องและ Cache Rules แล้ว'),
+   redesign&&h('label',null,h('input',{type:'checkbox',checked:form.dispatch_enabled,onChange:e=>change('dispatch_enabled',e.target.checked)}),' เปิดส่งอัตโนมัติตามโหมด'),
    h('label',null,h('input',{type:'checkbox',checked:form.dry_run,onChange:e=>change('dry_run',e.target.checked)}),' ทดลองระบบโดยยังไม่อัปเดตเว็บไซต์จริง'),
    h('details',{className:'sdd-cache-advanced',ref:connectionPanel,open:!data.credentials_ready||undefined},
     h('summary',null,'การเชื่อมต่อ Cloudflare'),
@@ -508,7 +545,9 @@ function CacheSettings({jobId}={}){
     h('p',{id:'sdd-cache-zone-help',className:'sdd-plan-help'},'คัดลอก Zone ID จากหน้า Overview ของโดเมนใน Cloudflare ช่องนี้ใช้ Zone ID ของเว็บไซต์'),
     h('label',null,'API Token',h('input',{type:'password',value:token,autoComplete:'new-password','aria-describedby':'sdd-cache-token-help',placeholder:data.connection?.has_token?'บันทึก Token ไว้แล้ว':'วาง API Token',onChange:e=>setToken(e.target.value)})),
     h('p',{id:'sdd-cache-token-help',className:'sdd-plan-help'},'ให้สิทธิ์ Cache Purge เฉพาะเว็บไซต์นี้ เว้นว่างเพื่อตรวจ Token ที่บันทึกไว้'),
-    h('button',{type:'button',onClick:connect},busy==='connect'?'กำลังตรวจการเชื่อมต่อ…':'ตรวจการเชื่อมต่อและบันทึก')),
+    redesign&&h('button',{type:'button',onClick:testConnection},'Test Token & Zone'),
+    redesign&&connectionCheck&&h('p',{role:'status'},connectionCheck.zone+' · '+connectionCheck.plan+' · '+(connectionCheck.token_active?'Token Active':'ยังยืนยันสถานะ Token ไม่ได้')),
+    h('button',{type:'button',onClick:connect},busy==='connect'?'กำลังตรวจการเชื่อมต่อ…':redesign?'ทดสอบสิทธิ์ Purge และบันทึก':'ตรวจการเชื่อมต่อและบันทึก')),
    h('details',{className:'sdd-cache-advanced'},
     h('summary',null,'หน้าที่อัปเดต'),
     h('p',{className:'sdd-plan-help'},'ครอบคลุมการแก้ราคาผ่าน SoundDD รวมถึงตอนโปรเริ่มและหมดเวลา ระบบรวมหน้าสินค้า หน้าร้าน หมวดหมู่ และหน้าแรก'),
@@ -611,7 +650,7 @@ async function renewNonce(){
 async function api(path, body, retry=true, signal) {
  if(connectionError)throw connectionError;
  const multipart=typeof FormData!=='undefined'&&body instanceof FormData;
- const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),body===undefined?90000:15000),sentNonce=nonce;
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),path.startsWith('ai/')?200000:body===undefined?90000:15000),sentNonce=nonce;
  const abort=()=>controller.abort();
  if(signal?.aborted)abort();else signal?.addEventListener('abort',abort,{once:true});
  let response,data;
@@ -757,10 +796,11 @@ function Setup({onClose,onSaved,jobId}){
  const allVisibleSelected=visibleTerms.length>0&&visibleTerms.every(t=>selected.has(t.id));
  return h('section',{className:'sdd-setup','aria-label':'ตั้งค่า'},h('header',{className:'sdd-setup-heading'},h('div',null,h('h2',null,'ตั้งค่าการใช้งาน'),h('p',null,'ตั้งค่าแบรนด์ ตรวจความพร้อม และควบคุมการแก้ไขสินค้า'))),
  error&&h('p',{role:'alert',className:'sdd-error'},error),success&&h('p',{role:'status',className:'sdd-success'},success),
+ cfg.canAdminister&&cfg.aiAssets&&h('a',{className:'sdd-secondary',href:cfg.workspaceUrl+'&ai=settings'},'ตั้งค่า AI Assistant และทดสอบการเชื่อมต่อ'),
  h('section',{className:'sdd-setup-card sdd-write-control','aria-labelledby':'sdd-write-heading'},h('div',{className:'sdd-write-header'},h('div',null,h('h3',{id:'sdd-write-heading'},'สถานะการแก้ไข'),h('p',null,'เมื่อปิดอยู่ ยังดูข้อมูลได้ แต่บันทึกราคาและสต็อกไม่ได้ รวมถึงหยุดการเริ่มและคืนราคาโปรอัตโนมัติจนกว่าจะเปิดอีกครั้ง')),h('span',{className:'sdd-write-pill '+(!settings?'neutral':stopped?'paused':'enabled'),role:'status'},!settings?(settingsLoading?'กำลังอ่านสถานะ…':'ยังอ่านสถานะไม่ได้'):stopped?'ปิดการแก้ไข':'เปิดให้แก้ไขแล้ว')),
  settingsError&&h('div',{role:'alert',className:'sdd-readiness blocked'},h('p',null,'อ่านการตั้งค่าไม่สำเร็จ · '+settingsError),h('button',{disabled:settingsLoading,onClick:loadSettings},'ลองอ่านการตั้งค่าอีกครั้ง')),
  !settings&&!settingsError&&h('p',{className:'sdd-readiness neutral',role:'status'},'กำลังอ่านการตั้งค่า ยังไม่มีการเปลี่ยนสถานะการแก้ไข'),
- settings&&(!cfg.canManageCache?h('p',null,'ติดต่อผู้ดูแลเว็บไซต์เพื่อเปิดหรือหยุดการแก้ไข'):stopped?h(wp.element.Fragment,null,
+ settings&&(!(cfg.canAdminister??cfg.canManageCache)?h('p',null,'ติดต่อผู้ดูแลเว็บไซต์เพื่อเปิดหรือหยุดการแก้ไข'):stopped?h(wp.element.Fragment,null,
  h('div',{className:'sdd-readiness '+(checking?'neutral':unavailable||blockers.length?'blocked':'ready'),role:'status'},h('strong',null,checking?'กำลังตรวจความพร้อม…':unavailable?'ยังตรวจความพร้อมไม่ได้':blockers.length?'ยังเปิดไม่ได้':'ผ่านเงื่อนไขระบบ'),
  checking?h('p',null,'รอผลตรวจสักครู่ ยังไม่มีการเปลี่ยนการตั้งค่า'):unavailable?h('div',null,h('p',null,healthError||settingsError),h('button',{onClick:()=>{loadSettings();loadHealth();}},'ลองตรวจความพร้อมอีกครั้ง')):blockers.length?h('ul',null,blockers.map((reason,i)=>h('li',{key:reason+i},reason))):h('p',null,'ระบบพร้อมในส่วนที่ปลั๊กอินตรวจได้ โปรดตรวจ backup และวิธีกู้คืนของร้านด้วย')),
  h('label',{className:'sdd-enable-ack'},h('input',{type:'checkbox',checked:enableAck,disabled:busy||checking||unavailable||!!blockers.length,onChange:e=>setEnableAck(e.target.checked)}),' ฉันตรวจสอบ backup และเข้าใจว่าการเปิดนี้อนุญาตให้ผู้มีสิทธิ์แก้ไขข้อมูลสินค้า'),h('button',{type:'button',className:'sdd-primary',disabled:busy||!canEnable,onClick:enableEditing},busy?'กำลังตรวจและบันทึก…':'เปิดให้แก้ไขสินค้า')):h('div',{className:'sdd-write-actions'},h('p',null,'ผู้ใช้ที่มีสิทธิ์สามารถแก้ไขสินค้าได้'),h('button',{type:'button',className:'sdd-danger-button',disabled:busy||settingsLoading||!!settingsError,onClick:pauseEditing},busy?'กำลังบันทึก…':'หยุดการแก้ไขชั่วคราว')))),
@@ -773,8 +813,8 @@ function Setup({onClose,onSaved,jobId}){
   h('p',null,'ส่งสรุปไปยังอีเมลผู้ดูแลเว็บไซต์เมื่อโปรเลยเวลาจบ 5 นาทีและยังต้องตรวจการคืนราคา เตือนซ้ำได้ทุก 6 ชั่วโมง'),
   h('label',null,h('input',{type:'checkbox',checked:!!settings.settings.promotion_email_alerts,disabled:busy,onChange:e=>persist({promotion_email_alerts:e.target.checked},'บันทึกการแจ้งเตือนแล้ว')}),' เปิดแจ้งเตือนทางอีเมล')),
  h('section',{className:'sdd-setup-card','aria-labelledby':'sdd-environment-heading'},h('div',{className:'sdd-card-heading'},h('h3',{id:'sdd-environment-heading'},'สภาพแวดล้อม'),h('span',{className:'sdd-setup-version'},'ปลั๊กอิน '+(health?.version||settings?.version||'—'))),h('div',{className:'sdd-environment-grid'},[['PHP',health?.runtime?.php||settings?.php],['WordPress',health?.runtime?.wordpress],['WooCommerce',health?.runtime?.woocommerce],['สกุลเงิน',settings?.currency],['ภาษี',settings?(settings.prices_include_tax?'รวมภาษี':'ไม่รวมภาษี'):null],['เขตเวลา',health?.runtime?.timezone]].map(([label,value])=>h('div',{key:label},h('span',null,label),h('strong',null,value||'กำลังอ่าน…')))),h('div',{className:'sdd-schema-state'},h('span',{className:'sdd-status '+(!settings?'neutral':settings.schema_ready?'active':'needs_review')},'ฐานข้อมูล '+(settings?(settings.schema_ready?'พร้อม':'ไม่พร้อม'):'กำลังตรวจ')))),
- h('section',{className:'sdd-setup-card sdd-brand-settings','aria-labelledby':'sdd-brands-heading'},h('div',{className:'sdd-card-heading'},h('h3',{id:'sdd-brands-heading',tabIndex:-1},'แท็กแบรนด์'),h('span',{className:'sdd-term-count'},'เลือก '+selected.size+' / '+terms.length)),h('p',null,'เลือกแท็กที่ใช้เป็นแบรนด์สำหรับค้นหาและกรองสินค้า การเปลี่ยนแปลงนี้ไม่ย้ายหรือลบแท็ก'),!cfg.canManageCache&&h('p',null,'อ่านอย่างเดียว · ติดต่อผู้ดูแลเว็บไซต์เพื่อเปลี่ยนแท็กแบรนด์'),h('div',{className:'sdd-term-controls'},h('input',{'aria-label':'ค้นหาแท็กแบรนด์',value:search,onChange:e=>setSearch(e.target.value),placeholder:'พิมพ์ชื่อแบรนด์เพื่อค้นหา…'}),h('button',{type:'button',disabled:busy||!cfg.canManageCache||!terms.length,'aria-pressed':allVisibleSelected,onClick:()=>{setSelected(prev=>{const next=new Set(prev);visibleTerms.forEach(t=>allVisibleSelected?next.delete(t.id):next.add(t.id));return next;});}},allVisibleSelected?(search?'ยกเลิกผลที่แสดง':'ยกเลิกทั้งหมด'):(search?'เลือกผลที่แสดง':'เลือกทั้งหมด'))),h('div',{className:'sdd-terms'},visibleTerms.map(t=>h('label',{key:t.id},h('input',{type:'checkbox',checked:selected.has(t.id),disabled:busy||!cfg.canManageCache,onChange:e=>{const next=new Set(selected);e.target.checked?next.add(t.id):next.delete(t.id);setSelected(next);}}),' '+t.name)),!visibleTerms.length&&h('p',{className:'sdd-empty'},termsLoading?'กำลังโหลดแท็กแบรนด์…':termsError?'ยังอ่านแท็กแบรนด์ไม่ได้ · '+termsError:terms.length?'ไม่พบแบรนด์ที่ตรงกับคำค้น':'ยังไม่มีแท็กแบรนด์ในระบบ'))),
- cfg.canManageCache&&h(CacheSettings,{jobId}),h(HealthPanel,{data:health,error:healthError,busy:healthBusy,onRefresh:loadHealth,stopped}),cfg.canLogs&&h('p',null,h('a',{href:cfg.debugUrl,target:'_blank',rel:'noopener noreferrer'},'ดูบันทึกเหตุการณ์ใน Debug')),h('div',{className:'sdd-actions'},h('button',{className:'sdd-primary',disabled:busy||settingsLoading||!!settingsError||!settings||!cfg.canManageCache,onClick:save},busy?'กำลังบันทึก…':'บันทึกการตั้งค่าแบรนด์'),h('button',{onClick:onClose,disabled:busy},'กลับตาราง')));
+ h('section',{className:'sdd-setup-card sdd-brand-settings','aria-labelledby':'sdd-brands-heading'},h('div',{className:'sdd-card-heading'},h('h3',{id:'sdd-brands-heading',tabIndex:-1},'แท็กแบรนด์'),h('span',{className:'sdd-term-count'},'เลือก '+selected.size+' / '+terms.length)),h('p',null,'เลือกแท็กที่ใช้เป็นแบรนด์สำหรับค้นหาและกรองสินค้า การเปลี่ยนแปลงนี้ไม่ย้ายหรือลบแท็ก'),!(cfg.canAdminister??cfg.canManageCache)&&h('p',null,'อ่านอย่างเดียว · ติดต่อผู้ดูแลเว็บไซต์เพื่อเปลี่ยนแท็กแบรนด์'),h('div',{className:'sdd-term-controls'},h('input',{'aria-label':'ค้นหาแท็กแบรนด์',value:search,onChange:e=>setSearch(e.target.value),placeholder:'พิมพ์ชื่อแบรนด์เพื่อค้นหา…'}),h('button',{type:'button',disabled:busy||!(cfg.canAdminister??cfg.canManageCache)||!terms.length,'aria-pressed':allVisibleSelected,onClick:()=>{setSelected(prev=>{const next=new Set(prev);visibleTerms.forEach(t=>allVisibleSelected?next.delete(t.id):next.add(t.id));return next;});}},allVisibleSelected?(search?'ยกเลิกผลที่แสดง':'ยกเลิกทั้งหมด'):(search?'เลือกผลที่แสดง':'เลือกทั้งหมด'))),h('div',{className:'sdd-terms'},visibleTerms.map(t=>h('label',{key:t.id},h('input',{type:'checkbox',checked:selected.has(t.id),disabled:busy||!(cfg.canAdminister??cfg.canManageCache),onChange:e=>{const next=new Set(selected);e.target.checked?next.add(t.id):next.delete(t.id);setSelected(next);}}),' '+t.name)),!visibleTerms.length&&h('p',{className:'sdd-empty'},termsLoading?'กำลังโหลดแท็กแบรนด์…':termsError?'ยังอ่านแท็กแบรนด์ไม่ได้ · '+termsError:terms.length?'ไม่พบแบรนด์ที่ตรงกับคำค้น':'ยังไม่มีแท็กแบรนด์ในระบบ'))),
+ cfg.canManageCache&&h('p',null,h('a',{href:cfg.workspaceUrl+'&sdd_view=cache'},'เปิด Cloudflare Purge Cache')),h(HealthPanel,{data:health,error:healthError,busy:healthBusy,onRefresh:loadHealth,stopped}),cfg.canLogs&&h('p',null,h('a',{href:cfg.debugUrl,target:'_blank',rel:'noopener noreferrer'},'ดูบันทึกเหตุการณ์ใน Debug')),h('div',{className:'sdd-actions'},h('button',{className:'sdd-primary',disabled:busy||settingsLoading||!!settingsError||!settings||!cfg.canManageCache,onClick:save},busy?'กำลังบันทึก…':'บันทึกการตั้งค่าแบรนด์'),h('button',{onClick:onClose,disabled:busy},'กลับตาราง')));
 }
 function downloadLogCsv(data){
  const columns=['เวลา (UTC)','ระดับ','เหตุการณ์','Request ID','ขั้นตอน','สาเหตุฐานข้อมูล'];
@@ -1392,7 +1432,11 @@ function PromotionImportReadyRow({row,editing,busy,onEdit,onCancel,onCheck,onCha
    h('div',{className:'sdd-import-period'},h('span',null,dateLabel(row.from)),h('span',null,'ถึง '+dateLabel(row.until)))));
 }
 function importElapsedTime(){return typeof performance!=='undefined'&&typeof performance.now==='function'?performance.now():Date.now();}
-function PromotionImport({onClose,onComplete,closeLabel='กลับปฏิทิน'}){
+// Only a batch already saved in this tab can enter the retired workflow.
+function hasLegacyPromotionBatch(){
+ try{return !!sessionStorage.getItem('sdd-promotion-import-'+cfg.userId);}catch{return false;}
+}
+function PromotionImport({onClose,onComplete,closeLabel='กลับปฏิทิน',recoveryOnly=false}){
  const reasonInput=useRef(null);
  const key='sdd-promotion-import-'+cfg.userId;
  const [batch,setBatch]=useState(()=>{try{return sessionStorage.getItem(key)||'';}catch{return '';}}),
@@ -1462,7 +1506,7 @@ function PromotionImport({onClose,onComplete,closeLabel='กลับปฏิ�
   if(remaining<=0&&!state.expiryChecked&&!state.busy){state.expiryChecked=true;setExpired(true);inspect(false);}
  };tick();const timer=setInterval(tick,1000);return()=>clearInterval(timer);},[preview?.expires_at,result]);
  async function upload(file){
-  if(!file||state.busy)return;
+  if(recoveryOnly||!file||state.busy)return;
   if(file.size>262144){setError('เลือกไฟล์ CSV ขนาดไม่เกิน 256 KB');return;}
   if(state.batch&&(state.preview?.revision>1||Object.values(state.drafts).some(csvDraftDirty))){
    if(!await confirmChange('การเลือกสินค้าและข้อมูลที่แก้ในชุดนี้จะถูกแทนที่ด้วยไฟล์ใหม่',{title:'เปลี่ยนไฟล์นำเข้า?',confirmLabel:'เลือกใช้ไฟล์ใหม่',cancelLabel:'กลับไปตรวจรายการ'}))return;
@@ -1596,9 +1640,9 @@ function PromotionImport({onClose,onComplete,closeLabel='กลับปฏิ�
     h('thead',null,h('tr',null,['แถว','สินค้า','ราคา (บาท)',...(permanent?[]:['ช่วงโปร'])].map(label=>h('th',{key:label,scope:'col'},label)))),
     h('tbody',null,readyRows))));
  return h('section',{ref:root,className:'sdd-promo-import'+(step===1?' sdd-import-upload-page':''),'aria-labelledby':'sdd-import-heading','aria-busy':busy},
-  h('div',{className:'sdd-import-page-heading'},h('h1',{id:'sdd-import-heading',tabIndex:-1,ref:heading},'นำเข้าโปรจาก CSV'),step===1&&h('p',null,'เลือกประเภทโปร อัปโหลดไฟล์ แล้วตรวจรายการก่อนยืนยัน')),
+  h('div',{className:'sdd-import-page-heading'},h('h1',{id:'sdd-import-heading',tabIndex:-1,ref:heading},recoveryOnly?'ตรวจชุดโปรเดิม':'นำเข้าโปรจาก CSV'),step===1&&h('p',null,recoveryOnly?'เปิดประวัติของชุดที่เคยบันทึก หรือใช้ AI Import สำหรับงานใหม่':'เลือกประเภทโปร อัปโหลดไฟล์ แล้วตรวจรายการก่อนยืนยัน')),
   h('ol',{className:'sdd-import-steps'},['อัปโหลดไฟล์','ตรวจรายการ','ผลการนำเข้า'].map((label,i)=>h('li',{key:label,'aria-current':step===i+1?'step':undefined,'data-state':step>i+1?'complete':step===i+1?'current':'upcoming'},h('span',{className:'sdd-import-step-number','aria-hidden':true},step>i+1?'✓':i+1),h('span',null,label)))),
-  h('input',{type:'file',accept:'.csv,text/csv',hidden:true,ref:input,onChange:e=>{const file=e.target.files[0];e.target.value='';upload(file);}}),
+  !recoveryOnly&&h('input',{type:'file',accept:'.csv,text/csv',hidden:true,ref:input,onChange:e=>{const file=e.target.files[0];e.target.value='';upload(file);}}),
   error&&h('p',{className:'sdd-error',role:'alert'},error),
   recovering&&h('p',{role:'status',className:'sdd-import-loading'},'กำลังเปิดชุดนำเข้าเดิม…'),
   busy&&!recovering&&h('p',{role:'status'},'กำลังตรวจข้อมูล…'),
@@ -1616,7 +1660,7 @@ function PromotionImport({onClose,onComplete,closeLabel='กลับปฏิ�
    h(wp.element.Fragment,null,h('p',null,'ราคาจะเปลี่ยนตามเวลาเริ่มของแต่ละรายการ'),
     h('button',{className:'sdd-primary',onClick:()=>onComplete(result.first_start)},'ดูในปฏิทินโปร'))):
   h(wp.element.Fragment,null,
-   !preview&&!batch&&h('div',{className:'sdd-import-card sdd-import-upload-card'},
+   !recoveryOnly&&!preview&&!batch&&h('div',{className:'sdd-import-card sdd-import-upload-card'},
     h('h2',null,'เลือกประเภทโปร'),
     h('fieldset',{className:'sdd-import-mode'},h('legend',{className:'sdd-import-visually-hidden'},'ประเภทโปร'),
      [['temporary','โปรชั่วคราว','กำหนดวันเริ่มและวันสิ้นสุด'],['permanent','ราคาโปรถาวร','ใช้ราคาใหม่ต่อเนื่อง ไม่มีวันสิ้นสุด']].map(([value,label,description])=>h('label',{key:value,className:'sdd-import-mode-option'+(mode===value?' is-selected':'')},
@@ -1681,20 +1725,20 @@ function PromotionImport({onClose,onComplete,closeLabel='กลับปฏิ�
     fileIssues.length>0&&h('div',{className:'sdd-import-issues',role:'status'},
      h('h3',null,'แก้ '+fileIssues.length+' แถวในไฟล์'),
      h('ul',null,fileIssues.map(issue=>h('li',{key:issue.row},h('strong',null,'แถว '+issue.row+(issue.name?' · '+issue.name:'')),h('p',null,issue.message)))),
-     h('button',{className:'sdd-primary',disabled:busy||expired||needsCheck||!!selecting||editing!==null||dirtyRows.length>0,onClick:()=>input.current.click()},'อัปโหลดไฟล์ที่แก้แล้ว')),
-    !issues.length&&!rows.length&&h('p',null,'ไม่มีรายการในชุดนี้ คืนแถวที่เอาออกหรือเลือกไฟล์ใหม่'),
+     recoveryOnly?h('p',null,'สำหรับไฟล์ที่ต้องแก้ไข ให้เปิดงานใหม่ใน AI Import'):h('button',{className:'sdd-primary',disabled:busy||expired||needsCheck||!!selecting||editing!==null||dirtyRows.length>0,onClick:()=>input.current.click()},'อัปโหลดไฟล์ที่แก้แล้ว')),
+    !issues.length&&!rows.length&&h('p',null,recoveryOnly?'ไม่มีรายการในชุดนี้ คืนแถวที่เอาออกหรือเปิด AI Import':'ไม่มีรายการในชุดนี้ คืนแถวที่เอาออกหรือเลือกไฟล์ใหม่'),
     !issues.length&&rows.length>0&&!dirtyRows.length&&editing===null&&!expired&&!needsCheck&&h('p',null,permanent?
      'ตรวจครบแล้ว '+rows.length+' รายการ พร้อมยืนยันเปลี่ยนราคา':
      'พร้อมตั้งโปร '+rows.length+' รายการ · เริ่มรายการแรก '+promoTime(Math.min(...rows.map(row=>row.start)))+' · จบรายการสุดท้าย '+promoTime(Math.max(...rows.map(row=>row.end)))),
     review),
-   expired&&h('div',{className:'sdd-import-expired',role:'status'},h('strong',null,'ชุดตรวจหมดอายุแล้ว'),h('p',null,preview?'ยังเก็บข้อมูลที่เห็นไว้ให้อ่านหรือคัดลอก กรุณาเลือกไฟล์ใหม่ก่อนยืนยัน':'กรุณาอัปโหลดไฟล์ใหม่เพื่อเริ่มตรวจอีกครั้ง'),h('button',{type:'button',disabled:busy,onClick:()=>input.current.click()},'เลือกไฟล์ใหม่')),
+   expired&&h('div',{className:'sdd-import-expired',role:'status'},h('strong',null,'ชุดตรวจหมดอายุแล้ว'),h('p',null,recoveryOnly?'ใช้ AI Import เพื่อเริ่มงานใหม่':preview?'ยังเก็บข้อมูลที่เห็นไว้ให้อ่านหรือคัดลอก กรุณาเลือกไฟล์ใหม่ก่อนยืนยัน':'กรุณาอัปโหลดไฟล์ใหม่เพื่อเริ่มตรวจอีกครั้ง'),!recoveryOnly&&h('button',{type:'button',disabled:busy,onClick:()=>input.current.click()},'เลือกไฟล์ใหม่')),
    (expired||result||progress)&&dirtyRows.length>0&&h('details',{className:'sdd-import-local-values',open:true},h('summary',null,'ค่าที่ยังไม่ตรวจ (ยังไม่ได้บันทึก)'),dirtyRows.map(number=>h('div',{key:number},h('strong',null,'แถว '+number+' · '+rowDrafts[number].name),h('pre',null,JSON.stringify(rowDrafts[number].values,null,2)))),progress&&h('p',null,'ค่าที่ยังไม่ตรวจไม่ได้รวมในชุดที่เริ่มบันทึกแล้ว'),progress&&h('button',{type:'button',onClick:()=>commitDrafts({})},'รับทราบและไม่ใช้ค่าที่ยังไม่ตรวจ')),
    h('div',{className:'sdd-import-actions sdd-import-footer'},
     h('div',{className:'sdd-import-footer-secondary'},h('button',{type:'button',disabled:busy,onClick:close},closeLabel),progress&&h('button',{type:'button',disabled:busy,onClick:async()=>{if(await askLeave())resetImport();}},'เก็บชุดนี้ไว้และกลับไปหน้านำเข้า'),
     preview&&!progress&&!result&&preview.expires_at&&h('div',{className:'sdd-import-expiry'},h('span',null,expired?'ชุดตรวจหมดอายุแล้ว':'เก็บชุดนี้ไว้ถึง ',!expired&&h('time',{dateTime:new Date(preview.expires_at*1000).toISOString()},displayDate(preview.expires_at,'time')),!expired&&' น.'),expiryWarning&&!expired&&h('p',{role:'status'},'เหลือเวลาไม่เกิน 5 นาที'))),
     h('div',{className:'sdd-import-footer-main'},
-     (preview||batch)&&h('button',{type:'button',className:'sdd-import-cancel',disabled:busy||recovering||!!progress,onClick:cancelImport,title:progress?'ชุดนี้เริ่มบันทึกแล้ว กรุณาตรวจผลคำสั่งเดิม':'ยกเลิกชุดตรวจนี้และกลับไปเลือกไฟล์ใหม่'},'ยกเลิกชุดนี้'),
-    preview&&!progress&&!needsCheck&&!fileIssues.length&&h('button',{disabled:busy||expired||needsCheck||!!selecting||editing!==null||dirtyRows.length>0,onClick:()=>input.current.click()},'เปลี่ยนไฟล์'),
+     (preview||batch)&&h('button',{type:'button',className:'sdd-import-cancel',disabled:busy||recovering||!!progress,onClick:cancelImport,title:progress?'ชุดนี้เริ่มบันทึกแล้ว กรุณาตรวจผลคำสั่งเดิม':recoveryOnly?'ยกเลิกชุดตรวจเดิม':'ยกเลิกชุดตรวจนี้และกลับไปเลือกไฟล์ใหม่'},'ยกเลิกชุดนี้'),
+    !recoveryOnly&&preview&&!progress&&!needsCheck&&!fileIssues.length&&h('button',{disabled:busy||expired||needsCheck||!!selecting||editing!==null||dirtyRows.length>0,onClick:()=>input.current.click()},'เปลี่ยนไฟล์'),
     !progress&&rows.length>0&&h('button',{type:'button',onClick:()=>matchedHeading.current?.focus()},'ดูรายการสินค้า ('+rows.length+')'),
     needsCheck?h('button',{className:'sdd-primary',disabled:busy||recovering,onClick:()=>inspect(false)},'ตรวจสถานะชุดเดิม'):
     progress?h(wp.element.Fragment,null,
@@ -1726,13 +1770,13 @@ function PromotionCalendar({onClose,onProduct,tick,month:controlledMonth,onMonth
  },[month,tick,importTick,calendarSearch,calendarStatus,calendarPage,dayOnly,dayOnly?selected:'']);
  const items=data?.items||[],selectedItems=items.filter(item=>applies(item,selected));
  const eventLabel=(item,day)=>{const start=datePart(String(item.starts_at))===day,end=datePart(String(item.ends_at))===day;return start&&end?'กำหนดเริ่มและจบ':start?'กำหนดเริ่ม':end?'กำหนดจบ':'อยู่ในช่วงที่ตั้งไว้';};
- if(importing)return h(PromotionImport,{onClose:()=>{setImporting(false);requestAnimationFrame(()=>document.getElementById('sdd-import-trigger')?.focus());},onComplete:start=>{
+ if(importing)return h(PromotionImport,{recoveryOnly:true,onClose:()=>{setImporting(false);requestAnimationFrame(()=>document.getElementById('sdd-import-trigger')?.focus());},onComplete:start=>{
   const day=datePart(String(start));setMonth(day.slice(0,7));
   if(onOptions)onOptions({calendarSearch:'',calendarStatus:'',calendarSelected:day});
   else{setLocalSearch('');setLocalStatus('');setLocalSelected(day);}
   setImportTick(t=>t+1);setImporting(false);
  }});
- return h('section',{className:'sdd-promo-calendar'},h('div',{className:'sdd-calendar-page-head'},h('div',null,h('span',{className:'sdd-dashboard-eyebrow'},'วางแผนโปรโมชัน'),h('h1',{id:'sdd-calendar-title',tabIndex:-1},'ปฏิทินโปรชั่วคราว'),h('p',null,'เฉพาะโปรชั่วคราวในปลั๊กอินนี้ · 1 รายการคือสินค้า หรือตัวเลือกสินค้า 1 ตัว')),h('div',{className:'sdd-import-actions'},cfg.canImportPromotions&&h('button',{id:'sdd-import-trigger',className:'sdd-primary',onClick:()=>setImporting(true)},'นำเข้าโปรจาก CSV'),h('button',{onClick:onClose},'← กลับไปจัดการสินค้า'))),
+ return h('section',{className:'sdd-promo-calendar'},h('div',{className:'sdd-calendar-page-head'},h('div',null,h('span',{className:'sdd-dashboard-eyebrow'},'วางแผนโปรโมชัน'),h('h1',{id:'sdd-calendar-title',tabIndex:-1},'ปฏิทินโปรชั่วคราว'),h('p',null,'เฉพาะโปรชั่วคราวในปลั๊กอินนี้ · 1 รายการคือสินค้า หรือตัวเลือกสินค้า 1 ตัว')),h('div',{className:'sdd-import-actions'},aiLink(),cfg.canImportPromotions&&hasLegacyPromotionBatch()&&h('button',{id:'sdd-import-trigger',className:'sdd-secondary',onClick:()=>setImporting(true)},'ตรวจชุดโปรเดิม'),h('button',{onClick:onClose},'← กลับไปจัดการสินค้า'))),
  h('div',{className:'sdd-calendar-filters'},h('label',null,'ค้นหาโปร',h('input',{value:calendarSearch,onChange:e=>{setCalendarPage(1);setCalendarSearch(e.target.value);},maxLength:200,placeholder:'ชื่อสินค้า, SKU หรือ ID'})),h('label',null,'สถานะปัจจุบัน',h('select',{value:calendarStatus,onChange:e=>{setCalendarPage(1);setCalendarStatus(e.target.value);}},h('option',{value:''},'ทุกสถานะ'),Object.entries(promoLabels).map(([id,label])=>h('option',{key:id,value:id},label)))),h('div',{className:'sdd-view-switch'},[['month','เดือน'],['list','รายการ']].map(([id,label])=>h('button',{key:id,'aria-pressed':calendarView===id,onClick:()=>{if(id==='month'){setDayOnly(false);setCalendarPage(1);}setCalendarView(id);}},label)))),
  h('div',{className:'sdd-calendar-layout'},h('section',{className:'sdd-calendar-card'},h('div',{className:'sdd-calendar-toolbar'},h('button',{onClick:()=>shift(-1),disabled:month==='2000-01','aria-label':'เดือนก่อนหน้า'},'←'),h('h2',{'aria-live':'polite'},monthName),h('button',{onClick:()=>shift(1),disabled:month==='2099-12','aria-label':'เดือนถัดไป'},'→'),h('button',{onClick:()=>{setCalendarPage(1);setDayOnly(false);setMonth(today.slice(0,7));setSelected(today);}},'วันนี้')),
  h('p',{className:'sdd-calendar-note'},'เวลาตามเว็บไซต์ '+(cfg.timezone||'UTC')+' · วันในปฏิทินเป็นช่วงที่ตั้งไว้ สถานะบอกผลล่าสุด'),h('div',{className:'sdd-calendar-legend'},[['pending','รอเริ่ม'],['active','กำลังใช้'],['needs_review','ต้องตรวจสอบ / เลยเวลาเริ่ม'],['restored','สิ้นสุด / ปิดแล้ว']].map(([key,label])=>h('span',{key},h('i',{className:'sdd-calendar-dot '+key,'aria-hidden':true}),label))),
@@ -1813,7 +1857,7 @@ function CatalogTabs({scope,counts,loading,onChange}){
 function readWorkspaceLocation(search){
  const q=new URLSearchParams(search),get=key=>q.get('sdd_'+key)||'',id=v=>/^[1-9][0-9]{0,17}$/.test(v)?v:'';
  const one=(key,values,fallback)=>values.includes(get(key))?get(key):fallback;
- return {view:one('view',['products','dashboard','calendar','setup'],'products'),search:get('search').slice(0,200),brand:id(get('brand')),status:one('stock',['instock','outofstock','onbackorder'],''),source:one('source',['new_promotion'],''),promotionPost:id(get('article')),promotion:['current','expiring','upcoming'].includes(get('scope'))?'':one('promotion',['none','current','expiring','future','expired','review'],''),page:/^[1-9][0-9]{0,5}$/.test(get('page'))?Number(get('page')):1,size:[20,50,100].includes(Number(get('size')))?Number(get('size')):50,scope:one('scope',['all','recent','current','expiring','upcoming'],'all'),orderby:one('sort',['name','sku','regular_price'],'name'),order:one('order',['asc','desc'],'asc'),month:/^20[0-9]{2}-(0[1-9]|1[0-2])$/.test(get('month'))?get('month'):datePart(String(Math.floor(Date.now()/1000))).slice(0,7),product:id(get('product')),field:one('field',['regular_price','sale_price','stock_status','temporary_sale'],'temporary_sale'),dashboardHours:one('hours',['24','168'],'24'),dashboardThreshold:one('threshold',['10','20','30','50'],'30'),dashboardTab:one('task',['problems','upcoming','changes','all'],'problems'),calendarSearch:get('calendar_search').slice(0,200),calendarStatus:one('calendar_status',['pending','active','needs_review','restored','cancelled','missed'],''),calendarView:one('calendar_view',['month','list'],'month'),calendarSelected:/^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/.test(get('day'))?get('day'):''};
+ return {view:one('view',['products','dashboard','calendar','setup','cache'],'products'),search:get('search').slice(0,200),brand:id(get('brand')),status:one('stock',['instock','outofstock','onbackorder'],''),source:one('source',['new_promotion'],''),promotionPost:id(get('article')),promotion:['current','expiring','upcoming'].includes(get('scope'))?'':one('promotion',['none','current','expiring','future','expired','review'],''),page:/^[1-9][0-9]{0,5}$/.test(get('page'))?Number(get('page')):1,size:[20,50,100].includes(Number(get('size')))?Number(get('size')):50,scope:one('scope',['all','recent','current','expiring','upcoming'],'all'),orderby:one('sort',['name','sku','regular_price'],'name'),order:one('order',['asc','desc'],'asc'),month:/^20[0-9]{2}-(0[1-9]|1[0-2])$/.test(get('month'))?get('month'):datePart(String(Math.floor(Date.now()/1000))).slice(0,7),product:id(get('product')),field:one('field',['regular_price','sale_price','stock_status','temporary_sale'],'temporary_sale'),dashboardHours:one('hours',['24','168'],'24'),dashboardThreshold:one('threshold',['10','20','30','50'],'30'),dashboardTab:one('task',['problems','upcoming','changes','all'],'problems'),calendarSearch:get('calendar_search').slice(0,200),calendarStatus:one('calendar_status',['pending','active','needs_review','restored','cancelled','missed'],''),calendarView:one('calendar_view',['month','list'],'month'),calendarSelected:/^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/.test(get('day'))?get('day'):''};
 }
 function workspaceOptions(r){return Object.fromEntries(['dashboardHours','dashboardThreshold','dashboardTab','calendarSearch','calendarStatus','calendarView','calendarSelected'].map(key=>[key,r[key]]));}
 function workspaceQuery(search,state){
@@ -2368,14 +2412,14 @@ function CloudflareProbe({onResult}){
    result.code&&h('p',null,cacheRemedy(result.code)),
    result.ok&&h('a',{href:result.url,target:'_blank',rel:'noopener noreferrer'},'เปิดหน้าสินค้าเพื่อตรวจราคา')));
 }
-function CloudflareZonePurge({onResult}){
+function CloudflareZonePurge({onResult,disabled=false}){
  const [confirmation,setConfirmation]=useState(''),[result,setResult]=useState(null);
  const [busy,setBusy]=useState(false),[error,setError]=useState('');
  const running=useRef(false);
  const host=cfg.homeUrl?new URL(cfg.homeUrl).hostname:'';
  async function submit(event){
   event.preventDefault();
-  if(running.current||!host||confirmation.trim()!==host)return;
+  if(disabled||running.current||!host||confirmation.trim()!==host)return;
   running.current=true;setBusy(true);setError('');setResult(null);
   try{
    setResult(await api('debug/cloudflare-purge-all',{hostname:confirmation.trim()}));
@@ -2384,19 +2428,19 @@ function CloudflareZonePurge({onResult}){
   finally{running.current=false;setBusy(false);onResult();}
  }
  return h('details',{className:'sdd-cache-backlog'},
-  h('summary',null,'ล้างแคชทั้งเว็บไซต์'),
+  h('summary',null,'Purge Everything · ล้างแคชทั้งเว็บไซต์'),
   h('p',null,'ล้างแคช Cloudflare ทั้ง Zone รวมทุกโดเมนย่อยที่อยู่ใน Zone เดียวกัน หน้าร้านอาจช้าลงระหว่างสร้างแคชใหม่'),
   h('form',{onSubmit:submit},
    h('div',{className:'sdd-audit-tools'},
     h('label',null,'พิมพ์ ',h('code',null,host),' เพื่อยืนยัน',
      h('input',{type:'text',value:confirmation,autoComplete:'off',autoCapitalize:'none',spellCheck:false,
       disabled:busy,'aria-label':'พิมพ์โดเมนเพื่อยืนยันการล้างแคชทั้ง Zone',onChange:e=>setConfirmation(e.target.value)})),
-    h('button',{type:'submit',className:'sdd-primary',disabled:busy||!host||confirmation.trim()!==host},busy?'กำลังส่ง…':'ยืนยันล้างแคชทั้ง Zone'))),
+    h('button',{type:'submit',className:'sdd-primary',disabled:disabled||busy||!host||confirmation.trim()!==host},busy?'กำลังส่ง…':'ยืนยันล้างแคชทั้ง Zone'))),
   error&&h('p',{role:'alert',className:'sdd-error'},error),
   result&&h('div',{role:'status'},h('p',null,result.ok?'Cloudflare รับคำขอล้างแคชทั้ง Zone แล้ว':result.http_status?'Cloudflare ไม่ตอบรับคำขอ':'ยังไม่ได้ผล HTTP จาก Cloudflare',
-   result.http_status?' · HTTP '+result.http_status:''),result.code&&h('p',null,cacheRemedy(result.code))));
+   result.http_status?' · HTTP '+result.http_status:''),result.ok&&result.covered_jobs!=null&&h('p',null,'ครอบคลุมงานเดิม '+result.covered_jobs+' งาน'),result.code&&h('p',null,cacheRemedy(result.code))));
 }
-function DebugApiHistory({kind}){
+function DebugApiHistory({kind,embedded=false}){
  const cloudflare=kind==='cloudflare',title=cloudflare?'Cloudflare Purge':'API ของ SoundDD';
  const [data,setData]=useState(null),[busy,setBusy]=useState(true),[saving,setSaving]=useState(false);
  const [error,setError]=useState(''),[page,setPage]=useState(1),[route,setRoute]=useState('');
@@ -2425,11 +2469,25 @@ function DebugApiHistory({kind}){
   finally{setSaving(false);}
  }
  const disabled=busy||saving;
- const headings=['เวลา','คำขอ','HTTP','ระยะเวลา',...(cloudflare?['ผลการส่ง','ที่มาและเป้าหมาย']:[])];
+ const headings=['เวลา','คำขอ','HTTP','ระยะเวลา',...(cloudflare?['ผู้ดำเนินการ','ผลการส่ง','ที่มาและเป้าหมาย']:[])];
+ async function exportHistory(){
+  setSaving(true);setError('');
+  try {
+   const entries=[];let current=1,more=true;
+   while(more&&current<=400){
+    const result=await api(endpoint+'?'+new URLSearchParams({page:String(current++),route,status,...(runFilter?{run_id:runFilter}:{})}));
+    entries.push(...result.items);more=result.has_more;
+   }
+   const quote=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
+   const columns=['occurred','origin','status','duration_ms','outcome','target_kind','target_count','job_ids','run_id','actor_id'];
+   const content='\uFEFF'+[columns.join(','),...entries.map(row=>columns.map(k=>quote(row[k])).join(','))].join('\r\n');
+   const url=URL.createObjectURL(new Blob([content],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='cloudflare-purge-history.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }catch(e){setError(e.message);}finally{setSaving(false);}
+ }
  function refreshAfterPurge(){setRunFilter('');setStatus('');setPage(1);setRefresh(n=>n+1);}
  function cacheSettingsLink(id=''){
   const url=new URL(cfg.workspaceUrl);
-  url.searchParams.set('view','setup');
+  url.searchParams.set('sdd_view','cache');
   if(id)url.searchParams.set('debug_job',id);
   return url.href;
  }
@@ -2439,14 +2497,14 @@ function DebugApiHistory({kind}){
     h('div',{className:'sdd-debug-history-view',role:'group','aria-label':'มุมมอง '+title},
      h('button',{type:'button','aria-pressed':view==='text',onClick:()=>setView('text')},'Text log'),
      h('button',{type:'button','aria-pressed':view==='table',onClick:()=>setView('table')},'ตาราง')),
-    h('button',{type:'button',disabled,onClick:()=>setRefresh(n=>n+1)},'รีเฟรช'))),
-  h('p',null,cloudflare?'แสดงคำขอที่ WordPress เรียกเพื่อส่งไปยัง Cloudflare ผลตอบรับและราคาที่ผู้ซื้อเห็นตรวจแยกกันได้':'แสดงคำขอที่ WordPress จับคู่กับเส้น API ของ SoundDD ได้',' · เก็บย้อนหลัง 7 วัน'),
-  cloudflare&&cfg.canManageCache&&h(CloudflareProbe,{onResult:refreshAfterPurge}),
-  cloudflare&&cfg.canManageCache&&h(CloudflareZonePurge,{onResult:refreshAfterPurge}),
+    h('button',{type:'button',disabled,onClick:()=>setRefresh(n=>n+1)},'รีเฟรช'),cloudflare&&h('button',{type:'button',disabled,onClick:exportHistory},'ดาวน์โหลด CSV'))),
+  h('p',null,cloudflare?'แสดงคำขอที่ WordPress เรียกเพื่อส่งไปยัง Cloudflare ผลตอบรับและราคาที่ผู้ซื้อเห็นตรวจแยกกันได้':'แสดงคำขอที่ WordPress จับคู่กับเส้น API ของ SoundDD ได้',cloudflare?' · เก็บย้อนหลังสูงสุด 30 วัน':' · เก็บย้อนหลัง 7 วัน'),
+  cloudflare&&embedded&&cfg.canManageCache&&h(CloudflareProbe,{onResult:refreshAfterPurge}),
+  cloudflare&&!embedded&&cfg.canManageCache&&h('a',{href:cfg.workspaceUrl+'&sdd_view=cache'},'เปิด Cloudflare Purge Cache'),
   runFilter&&h('p',null,'รอบทยอยส่ง ',h('code',null,runFilter),' ',
    h('button',{type:'button',onClick:()=>{setRunFilter('');setPage(1);}},'แสดงทุกรอบ')),
   !cloudflare&&data&&h('p',{role:'status'},data.enabled?'กำลังบันทึกคำขอ REST':'ปิดการบันทึกคำขอ REST อยู่',
-   cfg.canManageCache&&h('button',{type:'button',disabled,onClick:toggle},data.enabled?'พักการบันทึก':'เปิดการบันทึก')),
+   (cfg.canAdminister??cfg.canManageCache)&&h('button',{type:'button',disabled,onClick:toggle},data.enabled?'พักการบันทึก':'เปิดการบันทึก')),
   h('div',{className:'sdd-audit-tools'},
    !cloudflare&&h('label',null,'เส้น API',h('select',{value:route,disabled,onChange:e=>{setRoute(e.target.value);setPage(1);}},
     h('option',{value:''},'ทุกเส้น'),(data?.routes||[]).map(value=>h('option',{key:value,value},value)))),
@@ -2462,6 +2520,7 @@ function DebugApiHistory({kind}){
     h('tbody',null,data.items.map(row=>h('tr',{key:row.id},
      h('td',null,displayDate(Number(row.occurred))),h('td',null,h('code',null,row.method+' '+row.route)),
      h('td',null,Number(row.status)||'—'),h('td',null,row.outcome==='started'?'—':Number(row.duration_ms).toLocaleString('th-TH')+' ms'),
+     cloudflare&&h('td',null,row.actor_id?'#'+row.actor_id:'ระบบ / ไม่ระบุ'),
      cloudflare&&h('td',null,({started:'เริ่มเรียก API · ยังไม่มีผลที่บันทึก',accepted:'Cloudflare ตอบรับ',rejected:'Cloudflare ไม่ตอบรับ',unconfirmed:'พยายามส่งแล้ว · ยังยืนยันผลไม่ได้'})[row.outcome]),
      cloudflare&&h('td',null,row.origin==='connection'?'ตรวจการเชื่อมต่อ':row.origin==='backlog'?'ทยอยส่งงานค้าง':row.origin==='probe'?'ทดสอบจากปุ่ม':row.origin==='purge_all'?'ล้างแคชทั้ง Zone':'คิวอัปเดตราคาหน้าร้าน',
       row.target_kind!=='everything'&&h('small',null,row.target_kind==='prefixes'?'Prefix':'URL',' · ',row.target_count,' เป้าหมาย'),
@@ -2491,9 +2550,10 @@ function App(){
  const [viewOptions,setViewOptions]=useState(workspaceOptions(initial));
  const updateOptions=patch=>setViewOptions(v=>({...v,...patch}));
  const [catalogImport,setCatalogImport]=useState(false);
+ const [cacheView,setCacheView]=useState(cfg.canManageCache&&(initial.view==='cache'||(initial.view==='setup'&&new URLSearchParams(window.location?.search||'').has('debug_job'))));
  const [cacheJob,setCacheJob]=useState(()=>{
   const job=new URLSearchParams(window.location?.search||'').get('debug_job');
-  return cfg.canManageCache&&initial.view==='setup'&&/^[1-9][0-9]{0,17}$/.test(job||'')?job:'';
+  return cfg.canManageCache&&['setup','cache'].includes(initial.view)&&/^[1-9][0-9]{0,17}$/.test(job||'')?job:'';
  }),[auditOptions,setAuditOptions]=useState(null);
  const [bulkSelection,setBulkSelection]=useState(new Map()),[bulkAction,setBulkAction]=useState(null);
  const [bulkOpenError,setBulkOpenError]=useState('');
@@ -2554,14 +2614,14 @@ function App(){
  const generation=useRef(0),clientId=useRef(uuid()),liveState=useRef({}),lastWorkspaceURL=useRef(window.location?.href||'');
  const [syncAt,setSyncAt]=useState(''),[syncMessage,setSyncMessage]=useState('');
  const [brandsStatus,setBrandsStatus]=useState('loading'),[brandsError,setBrandsError]=useState('');
- liveState.current={setup,dashboard,calendar,session,loading};
- useEffect(()=>{const restore=async()=>{const target=window.location.search;if(!await allowImportLeave()){window.history.pushState(null,'',lastWorkspaceURL.current);return;}setCatalogImport(false);const r=readWorkspaceLocation(target);setSearch(r.search);setQuery(r.search);setPage(r.page);setSize(r.size);setBrand(r.brand);setStatus(r.status);setSource(r.source);setPromotionPost(r.promotionPost);setPromotion(r.promotion);setScope(r.scope);setOrderby(r.orderby);setOrder(r.order);setDashboard(cfg.canSettings&&r.view==='dashboard');setCalendar(cfg.canSettings&&r.view==='calendar');setSetup(cfg.canSettings&&r.view==='setup');setCalendarMonth(r.month);setViewOptions(workspaceOptions(r));setFocusedProduct(r.product?{id:r.product,field:r.field}:null);setAuditProduct(null);};window.addEventListener('popstate',restore);return()=>window.removeEventListener('popstate',restore);},[]);
- useEffect(()=>{if(!window.history||!window.location)return;const q=workspaceQuery(window.location.search,{...viewOptions,view:dashboard?'dashboard':calendar?'calendar':setup?'setup':'products',search:query,brand,status,source,promotionPost,promotion,page,size,scope,orderby,order,month:calendarMonth,product:focusedProduct?.id||'',field:focusedProduct?.field||''});if(q!==window.location.search.replace(/^\?/,''))window.history.pushState(null,'',window.location.pathname+'?'+q+window.location.hash);lastWorkspaceURL.current=window.location.href;},[dashboard,calendar,setup,query,brand,status,source,promotionPost,promotion,page,size,scope,orderby,order,calendarMonth,focusedProduct?.id,focusedProduct?.field,viewOptions]);
+ liveState.current={setup:setup||cacheView,dashboard,calendar,session,loading};
+ useEffect(()=>{const restore=async()=>{const target=window.location.search;if(!await allowImportLeave()){window.history.pushState(null,'',lastWorkspaceURL.current);return;}setCatalogImport(false);const r=readWorkspaceLocation(target);setSearch(r.search);setQuery(r.search);setPage(r.page);setSize(r.size);setBrand(r.brand);setStatus(r.status);setSource(r.source);setPromotionPost(r.promotionPost);setPromotion(r.promotion);setScope(r.scope);setOrderby(r.orderby);setOrder(r.order);setDashboard(cfg.canSettings&&r.view==='dashboard');setCalendar(cfg.canSettings&&r.view==='calendar');setSetup(cfg.canSettings&&r.view==='setup');setCacheView(cfg.canManageCache&&r.view==='cache');setCalendarMonth(r.month);setViewOptions(workspaceOptions(r));setFocusedProduct(r.product?{id:r.product,field:r.field}:null);setAuditProduct(null);};window.addEventListener('popstate',restore);return()=>window.removeEventListener('popstate',restore);},[]);
+ useEffect(()=>{if(!window.history||!window.location)return;const q=workspaceQuery(window.location.search,{...viewOptions,view:cacheView?'cache':dashboard?'dashboard':calendar?'calendar':setup?'setup':'products',search:query,brand,status,source,promotionPost,promotion,page,size,scope,orderby,order,month:calendarMonth,product:focusedProduct?.id||'',field:focusedProduct?.field||''});if(q!==window.location.search.replace(/^\?/,''))window.history.pushState(null,'',window.location.pathname+'?'+q+window.location.hash);lastWorkspaceURL.current=window.location.href;},[dashboard,calendar,setup,cacheView,query,brand,status,source,promotionPost,promotion,page,size,scope,orderby,order,calendarMonth,focusedProduct?.id,focusedProduct?.field,viewOptions]);
 
  useEffect(()=>{const failed=e=>{setSession(true);setError(e.detail.message);setSyncMessage('หยุดอัปเดตอัตโนมัติชั่วคราว');};window.addEventListener('sdd:connection-error',failed);return()=>window.removeEventListener('sdd:connection-error',failed);},[]);
  useEffect(()=>{const receive=e=>{for(const id of [...e.detail.items.map(r=>r.id),...e.detail.unavailable])workspacePresence.delete(id);for(const [id,entries] of Object.entries(e.detail.presence||{}))workspacePresence.set(id,entries);setData(d=>({...d,items:mergeLiveRows(d.items,e.detail)}));setSyncAt(e.detail.server_time);setSyncMessage('');};window.addEventListener('sdd:workspace-sync',receive);return()=>window.removeEventListener('sdd:workspace-sync',receive);},[]);
  useEffect(()=>{
-  if(setup||dashboard||calendar||focusedProduct||auditProduct!==null||session)return;let stopped=false,running=false,debounce,nextAttempt=0;
+  if(cacheView||setup||dashboard||calendar||focusedProduct||auditProduct!==null||session)return;let stopped=false,running=false,debounce,nextAttempt=0;
   const focused=()=>{const el=document.activeElement;if(!el||!el.matches('input,select,textarea')||el.disabled)return null;const row=el.closest('[data-product-id],[data-promotion-for]'),field=el.dataset.sddField||el.closest('[data-sdd-focus-field]')?.dataset.sddFocusField;return row&&field?{product_id:row.dataset.productId||row.dataset.promotionFor,field}:null;};
   const poll=async(clear=false)=>{
    if(stopped||running||liveState.current.loading||(!clear&&Date.now()<nextAttempt)||(!clear&&document.hidden))return;
@@ -2575,7 +2635,7 @@ function App(){
   window.addEventListener('focusin',focusChanged);window.addEventListener('focusout',focusChanged);document.addEventListener('visibilitychange',visibility);
   const timer=setInterval(()=>poll(),15000);
   return()=>{stopped=true;clearInterval(timer);clearTimeout(debounce);window.removeEventListener('focusin',focusChanged);window.removeEventListener('focusout',focusChanged);document.removeEventListener('visibilitychange',visibility);api('workspace-sync',{ids:[],client_id:clientId.current,active:null}).catch(()=>{});};
- },[setup,dashboard,calendar,focusedProduct?.id,auditProduct,session]);
+ },[cacheView,setup,dashboard,calendar,focusedProduct?.id,auditProduct,session]);
  useEffect(()=>{if(!cfg.canSettings||session)return;let alive=true,running=false;const refresh=async()=>{if(!alive||running||document.hidden)return;running=true;try{const result=await api('promotion-alerts');if(alive)setAlertState(result.state);}catch(e){if(alive)setAlertState('unknown');}finally{running=false;}};const visible=()=>{if(!document.hidden)refresh();};refresh();const timer=setInterval(refresh,60000);document.addEventListener('visibilitychange',visible);return()=>{alive=false;clearInterval(timer);document.removeEventListener('visibilitychange',visible);};},[tick,session]);
  useEffect(()=>{showConfirmation=setConfirmation;return()=>{showConfirmation=null;};},[]);
  useEffect(()=>{if(search===query)return;const t=setTimeout(()=>{setQuery(search);setPage(1);},300);return()=>clearTimeout(t);},[search]);
@@ -2631,29 +2691,29 @@ function App(){
  }
  function clearFilters(){setBrand('');setStatus('');setPromotion('');setSource('');setPromotionPost('');setBrandSearch('');setArticleSearch('');setPage(1);}
  const filter=(label,value,set,options)=>h('label',{className:'sdd-filter'},h('span',null,label),h('select',{'aria-label':label,value,onChange:e=>{set(e.target.value);setPage(1);}},h('option',{value:''},'ทั้งหมด'),options.map(o=>h('option',{key:o.id,value:o.id},o.name))));
- return h('div',{className:'sdd-app'},h('header',{className:'sdd-topbar'},h('a',{className:'sdd-brand',href:cfg.back,onClick:event=>{if(importLeaveGuard){event.preventDefault();navigateFromImport(()=>{window.location.href=cfg.back;});}},'aria-label':'SoundDD กลับหลังบ้าน WordPress'},h('img',{src:cfg.logo,alt:'SoundDD',width:164,height:48})),h('div',{className:'sdd-app-identity'},h('strong',null,'Stock & Price'),h('span',null,'จัดการสินค้าและโปรโมชัน')),h('nav',{className:'sdd-main-nav','aria-label':'เมนูหลัก'},[['products','สินค้า'],...(cfg.canSettings?[['dashboard','ภาพรวมงาน'],['calendar','ปฏิทินโปร'],['setup','ตั้งค่า']]:[])].map(([id,label])=>h('button',{key:id,'aria-current':(id==='products'&&!dashboard&&!calendar&&!setup&&auditProduct===null||id==='dashboard'&&dashboard||id==='calendar'&&calendar||id==='setup'&&setup)?'page':undefined,onClick:()=>navigateFromImport(()=>{setBulkAction(null);setCacheJob('');setCatalogImport(false);setFocusedProduct(null);setDashboard(id==='dashboard');setCalendar(id==='calendar');setSetup(id==='setup');setAuditProduct(null);})},label,id==='dashboard'&&alertState==='attention'&&h('span',{className:'sdd-alert-dot','aria-label':'มีโปรที่ต้องตรวจสอบ'}),id==='dashboard'&&alertState==='unknown'&&h('span',null,' · ตรวจแจ้งเตือนไม่ได้'))),cfg.canLogs&&h('a',{className:'sdd-debug-link',href:cfg.debugUrl,target:'_blank',rel:'noopener noreferrer'},'Debug')),h('span',{className:'sdd-spacer'}),h('span',{className:'sdd-header-user'},h('span',{className:'sdd-user-avatar','aria-hidden':true},(cfg.user||'S').slice(0,1)),cfg.user),h('button',{className:'sdd-refresh-button','aria-label':'รีเฟรชข้อมูล',onClick:()=>setTick(t=>t+1),disabled:loading},'↻ รีเฟรช')),
+ return h('div',{className:'sdd-app'},h('header',{className:'sdd-topbar'},h('a',{className:'sdd-brand',href:cfg.back,onClick:event=>{if(importLeaveGuard){event.preventDefault();navigateFromImport(()=>{window.location.href=cfg.back;});}},'aria-label':'SoundDD กลับหลังบ้าน WordPress'},h('img',{src:cfg.logo,alt:'SoundDD',width:164,height:48})),h('div',{className:'sdd-app-identity'},h('strong',null,'Stock & Price'),h('span',null,'จัดการสินค้าและโปรโมชัน')),h('nav',{className:'sdd-main-nav','aria-label':'เมนูหลัก'},[['products','สินค้า'],...(cfg.canSettings?[['dashboard','ภาพรวมงาน'],['calendar','ปฏิทินโปร']]:[]),...(cfg.canManageCache?[['cache','Cloudflare Purge Cache']]:[]),...(cfg.canSettings?[['setup','ตั้งค่า']]:[])].map(([id,label])=>h('button',{key:id,'aria-current':(id==='products'&&!cacheView&&!dashboard&&!calendar&&!setup&&auditProduct===null||id==='cache'&&cacheView||id==='dashboard'&&dashboard||id==='calendar'&&calendar||id==='setup'&&setup)?'page':undefined,onClick:()=>navigateFromImport(()=>{setBulkAction(null);setCacheJob('');setCatalogImport(false);setFocusedProduct(null);setDashboard(id==='dashboard');setCalendar(id==='calendar');setSetup(id==='setup');setCacheView(id==='cache');setAuditProduct(null);})},label,id==='dashboard'&&alertState==='attention'&&h('span',{className:'sdd-alert-dot','aria-label':'มีโปรที่ต้องตรวจสอบ'}),id==='dashboard'&&alertState==='unknown'&&h('span',null,' · ตรวจแจ้งเตือนไม่ได้'))),cfg.canLogs&&h('a',{className:'sdd-debug-link',href:cfg.debugUrl,target:'_blank',rel:'noopener noreferrer'},'Debug')),h('span',{className:'sdd-spacer'}),h('span',{className:'sdd-header-user'},h('span',{className:'sdd-user-avatar','aria-hidden':true},(cfg.user||'S').slice(0,1)),cfg.user),h('button',{className:'sdd-refresh-button','aria-label':'รีเฟรชข้อมูล',onClick:()=>setTick(t=>t+1),disabled:loading},'↻ รีเฟรช')),
  h('main',{className:'sdd-wrap'},pendingDrafts.length>0&&h('div',{className:'sdd-unsaved-banner',role:'status'},h('strong',null,'มีข้อมูลที่ยังไม่บันทึกหรือรอตรวจผล '+pendingDrafts.length+' ช่อง'),h('div',{className:'sdd-draft-links'},pendingDrafts.map(d=>h('button',{key:d.id+':'+d.field,onClick:()=>openDashboardProduct(d.id,d.field)},'#'+d.id+' · '+(d.field==='temporary_sale'?'แบบร่างโปร':labels[d.field]||d.field)+(d.state==='unknown'?' · ตรวจผล':''))))),h('details',{className:'sdd-note'},h('summary',null,'ข้อมูลการอัปเดตและคีย์ลัด'),h('span',null,'ข้อมูลล่าสุด '+((syncAt||data.server_time)?displayDate(syncAt||data.server_time):'—')+' · '+(syncMessage||'อัปเดตราคาที่แสดงทุก 15 วินาที')+' · รีเฟรชเพื่อปรับผลค้นหาและลำดับ · กด Enter เพื่อยืนยันราคา · Esc เพื่อยกเลิก')),
  session&&h('div',{className:'sdd-session',role:'alert'},h('a',{href:cfg.login,target:'_blank',rel:'noopener noreferrer'},'เข้าสู่ระบบอีกแท็บ'),h('button',{onClick:refreshSession},'เชื่อมต่อใหม่'),session&&h('span',null,'หยุดการเชื่อมต่อชั่วคราว ค่าที่พิมพ์ไว้ยังอยู่ · หากเข้าสู่ระบบหมดอายุ ให้เข้าสู่ระบบอีกแท็บแล้วกดเชื่อมต่อใหม่')),
- error&&!focusedProduct&&h('p',{role:'alert',className:'sdd-error'},error),bulkAction?.loading?h('p',{role:'status',className:'sdd-loading-notice'},'กำลังโหลดราคาและโปรล่าสุดของรายการที่เลือก…'):bulkAction?h(BulkPricePanel,{selection:bulkSelection,eventId:bulkAction.eventId,rollbackBatchId:bulkAction.rollbackBatchId,onRollbackBatch:id=>setBulkAction({rollbackBatchId:id}),key:bulkAction.rollbackBatchId||bulkAction.eventId||'bulk',onClose:closeBulk,onChanged:bulkChanged}):focusedProduct&&auditProduct===null?h(DirectProduct,{key:focusedProduct.id,id:focusedProduct.id,field:focusedProduct.field,tick,onSaved:saved,onClose:returnFromProduct,onAudit:id=>{setAuditOptions(null);setAuditProduct(id);},onCacheJob:cfg.canManageCache?job=>{setCacheJob(job);setFocusedProduct(null);setSetup(true);}:undefined}):focusedProduct&&auditProduct!==null?h(AuditPanel,{productId:auditProduct,...auditOptions,onClose:()=>{setAuditProduct(null);if(auditOptions?.fromDashboard)setDashboard(true);setAuditOptions(null);},onRollback:eventId=>setBulkAction({eventId}),onRollbackBatch:rollbackBatchId=>setBulkAction({rollbackBatchId})}):catalogImport&&cfg.canImportPromotions?h(PromotionImport,{
-  closeLabel:'กลับไปจัดการสินค้า',onClose:()=>{setCatalogImport(false);requestAnimationFrame(()=>document.getElementById('sdd-import-trigger')?.focus());},onComplete:start=>{
+ error&&!focusedProduct&&h('p',{role:'alert',className:'sdd-error'},error),bulkAction?.loading?h('p',{role:'status',className:'sdd-loading-notice'},'กำลังโหลดราคาและโปรล่าสุดของรายการที่เลือก…'):bulkAction?h(BulkPricePanel,{selection:bulkSelection,eventId:bulkAction.eventId,rollbackBatchId:bulkAction.rollbackBatchId,onRollbackBatch:id=>setBulkAction({rollbackBatchId:id}),key:bulkAction.rollbackBatchId||bulkAction.eventId||'bulk',onClose:closeBulk,onChanged:bulkChanged}):focusedProduct&&auditProduct===null?h(DirectProduct,{key:focusedProduct.id,id:focusedProduct.id,field:focusedProduct.field,tick,onSaved:saved,onClose:returnFromProduct,onAudit:id=>{setAuditOptions(null);setAuditProduct(id);},onCacheJob:cfg.canManageCache?job=>{setCacheJob(job);setFocusedProduct(null);setSetup(false);setCacheView(true);}:undefined}):focusedProduct&&auditProduct!==null?h(AuditPanel,{productId:auditProduct,...auditOptions,onClose:()=>{setAuditProduct(null);if(auditOptions?.fromDashboard)setDashboard(true);setAuditOptions(null);},onRollback:eventId=>setBulkAction({eventId}),onRollbackBatch:rollbackBatchId=>setBulkAction({rollbackBatchId})}):catalogImport&&cfg.canImportPromotions?h(PromotionImport,{
+  recoveryOnly:true,closeLabel:'กลับไปจัดการสินค้า',onClose:()=>{setCatalogImport(false);requestAnimationFrame(()=>document.getElementById('sdd-import-trigger')?.focus());},onComplete:start=>{
    const day=datePart(String(start));
    setCalendarMonth(day.slice(0,7));
    updateOptions({calendarSearch:'',calendarStatus:'',calendarSelected:day});
    setCatalogImport(false);
    setCalendar(true);
   }
- }):calendar?h(PromotionCalendar,{tick,options:viewOptions,onOptions:updateOptions,month:calendarMonth,onMonthChange:setCalendarMonth,onClose:()=>setCalendar(false),onProduct:openDashboardProduct}):dashboard?h(Dashboard,{tick,options:viewOptions,onOptions:updateOptions,onClose:()=>setDashboard(false),onAudit:cfg.canAudit?(id,initialField,eventId)=>{setDashboard(false);setAuditOptions({initialField,eventId,fromDashboard:true});setAuditProduct(id);}:undefined,onSettings:()=>{setDashboard(false);setSetup(true);},onProduct:openDashboardProduct}):auditProduct!==null?h(AuditPanel,{productId:auditProduct,...auditOptions,onClose:()=>{setAuditProduct(null);if(auditOptions?.fromDashboard)setDashboard(true);setAuditOptions(null);},onRollback:eventId=>setBulkAction({eventId}),onRollbackBatch:rollbackBatchId=>setBulkAction({rollbackBatchId})}):setup?h(Setup,{jobId:cacheJob,onClose:()=>{setCacheJob('');setSetup(false);},onSaved:()=>setTick(t=>t+1)}):h(wp.element.Fragment,null,
+ }):calendar?h(PromotionCalendar,{tick,options:viewOptions,onOptions:updateOptions,month:calendarMonth,onMonthChange:setCalendarMonth,onClose:()=>setCalendar(false),onProduct:openDashboardProduct}):dashboard?h(Dashboard,{tick,options:viewOptions,onOptions:updateOptions,onClose:()=>setDashboard(false),onAudit:cfg.canAudit?(id,initialField,eventId)=>{setDashboard(false);setAuditOptions({initialField,eventId,fromDashboard:true});setAuditProduct(id);}:undefined,onSettings:()=>{setDashboard(false);setSetup(true);},onProduct:openDashboardProduct}):auditProduct!==null?h(AuditPanel,{productId:auditProduct,...auditOptions,onClose:()=>{setAuditProduct(null);if(auditOptions?.fromDashboard)setDashboard(true);setAuditOptions(null);},onRollback:eventId=>setBulkAction({eventId}),onRollbackBatch:rollbackBatchId=>setBulkAction({rollbackBatchId})}):cacheView?h(CacheSettings,{jobId:cacheJob,redesign:true}):setup?h(Setup,{jobId:cacheJob,onClose:()=>{setCacheJob('');setSetup(false);},onSaved:()=>setTick(t=>t+1)}):h(wp.element.Fragment,null,
  data.write_access&&!data.write_access.enabled&&h('section',{className:'sdd-warning',role:'status'},h('strong',null,'ขณะนี้เป็นโหมดอ่านอย่างเดียว'),h('p',null,data.write_access.reasons.join(' · ')),data.write_access.can_manage_settings?h('button',{onClick:()=>setSetup(true)},'ตั้งค่าเพื่อเปิดการแก้ไข'):h('p',null,'ติดต่อผู้ดูแลเพื่อเปิดการแก้ไขหรือปรับสิทธิ์บัญชี')),
  h('section',{className:'sdd-workspace-heading','aria-labelledby':'sdd-workspace-title'},
   h('div',{className:'sdd-workspace-heading-copy'},h('span',{className:'sdd-dashboard-eyebrow'},'พื้นที่ทำงานของร้าน'),h('h1',{id:'sdd-workspace-title'},'จัดการสินค้าและราคา'),h('p',null,'ค้นหาสินค้า แก้ราคาและสต็อก หรือตั้งโปรชั่วคราวได้ในที่เดียว')),
-  h('div',{className:'sdd-workspace-heading-actions'},h('div',{className:'sdd-workspace-total'},h('span',null,'สินค้าในระบบ'),h('strong',null,loading?'…':data.catalog_total.toLocaleString('th-TH')),h('small',null,'ไม่นับตัวเลือกย่อย')),cfg.canImportPromotions&&h('button',{type:'button',id:'sdd-import-trigger','aria-label':'นำเข้าโปรจาก CSV',className:'sdd-secondary sdd-workspace-import',onClick:()=>setCatalogImport(true)},h('span',{className:'sdd-import-label-desktop'},'นำเข้าโปรจาก CSV'),h('span',{className:'sdd-import-label-mobile','aria-hidden':true},'นำเข้า CSV')))),
+  h('div',{className:'sdd-workspace-heading-actions'},h('div',{className:'sdd-workspace-total'},h('span',null,'สินค้าในระบบ'),h('strong',null,loading?'…':data.catalog_total.toLocaleString('th-TH')),h('small',null,'ไม่นับตัวเลือกย่อย')),aiLink(),cfg.canImportPromotions&&hasLegacyPromotionBatch()&&h('button',{type:'button',id:'sdd-import-trigger',className:'sdd-secondary',onClick:()=>setCatalogImport(true)},'ตรวจชุดโปรเดิม'))),
  bulkOpenError&&h('p',{role:'alert',className:'sdd-error'},bulkOpenError),
  cfg.canBulk&&h('div',{className:'sdd-import-actions sdd-catalog-bulk-actions'},h('button',{id:'sdd-bulk-trigger',type:'button',onClick:openBulk},'แก้ราคาหลายรายการ · '+bulkSelection.size+' ที่เลือก'),bulkSelection.size>0&&h('button',{type:'button',onClick:()=>{setBulkOpenError('');setBulkSelection(new Map());}},'ล้างรายการที่เลือก')),
  h(CatalogTabs,{scope,counts:resultsMatch?data.tab_counts:null,loading:loading||!!data.counts_loading,onChange:id=>{setScope(id);setPromotion('');setPage(1);setPromoId(null);}}),
  h('small',{className:'sdd-catalog-tabs-hint'},'เลื่อนแท็บเพื่อดูสถานะโปรเพิ่มเติม →'),
  ({current:'แสดงเฉพาะโปรชั่วคราวที่กำลังใช้อยู่',expiring:'เฉพาะโปรชั่วคราวที่กำลังใช้และจะสิ้นสุดภายใน 24 ชั่วโมง',upcoming:'เฉพาะโปรชั่วคราวที่ยังไม่ถึงเวลาเริ่ม'}[scope])&&h('p',{className:'sdd-recent-note',role:'note'},({current:'แสดงเฉพาะโปรชั่วคราวที่กำลังใช้อยู่',expiring:'เฉพาะโปรชั่วคราวที่กำลังใช้และจะสิ้นสุดภายใน 24 ชั่วโมง',upcoming:'เฉพาะโปรชั่วคราวที่ยังไม่ถึงเวลาเริ่ม'}[scope])),
  scope==='recent'&&h('p',{className:'sdd-recent-note'},'แสดงสินค้าที่เปลี่ยนราคาผ่านปลั๊กอินนี้ล่าสุดก่อน รวมการเริ่มและจบโปรชั่วคราว'),
- h('div',{className:'sdd-toolbar'},h('div',{className:'sdd-toolbar-search'},h('label',{className:'sdd-search'},h('span',null,'ค้นหาสินค้า'),h('input',{id:'sdd-catalog-search',value:search,onChange:e=>setSearch(e.target.value),maxLength:200,placeholder:data.brand_configured?'ชื่อสินค้า, SKU, แบรนด์ หรือ ID…':'ชื่อสินค้า, SKU หรือ ID…'})),search&&h('button',{className:'sdd-search-clear','aria-label':'ล้างคำค้นสินค้า',onClick:()=>setSearch('')},'×')),h('div',{className:'sdd-toolbar-actions'},h('button',{className:'sdd-filter-toggle','aria-expanded':filters,'aria-controls':'sdd-filter-options',onClick:()=>setFilters(v=>!v)},h('span',{'aria-hidden':true},filters?'▴ ':'▾ '),'ตัวกรอง'+([brand,status,promotion,source,promotionPost].filter(Boolean).length?' ('+[brand,status,promotion,source,promotionPost].filter(Boolean).length+')':'')),h('button',{className:'sdd-clear-filters',onClick:clearFilters,disabled:!selectedFilters.length&&!brandSearch&&!articleSearch},h('span',{'aria-hidden':true},'× '),'ล้างตัวกรอง')),h('div',{id:'sdd-filter-options',className:'sdd-filter-drawer',hidden:!filters},filter('แหล่งสินค้า',source,v=>{setSource(v);setPromotionPost('');setArticleSearch('');},[{id:'new_promotion',name:'ในบทความโปรโมชัน'}]),source==='new_promotion'&&h('label',{className:'sdd-filter sdd-article-search'},h('span',null,'ค้นหาบทความ'),h('input',{value:articleSearch,onChange:e=>setArticleSearch(e.target.value),placeholder:'ชื่อบทความหรือ ID…','aria-label':'ค้นหาบทความโปรโมชัน'})),source==='new_promotion'&&h('label',{className:'sdd-filter sdd-article-picker'},h('span',null,'บทความโปรโมชัน'),h('select',{'aria-label':'เลือกบทความโปรโมชัน',value:promotionPost,onChange:e=>{setPromotionPost(e.target.value);setPage(1);setPromoId(null);}},h('option',{value:''},'ทุกบทความ'),shownArticles.map(a=>h('option',{key:a.id,value:a.id},a.date+' · '+a.title+' (#'+a.id+')')))),h(CatalogBrandFilter,{configured:data.brand_configured,loading:brandsStatus==='loading'||(!data.server_time&&!error),error:brandsError||(!data.server_time?error:''),brands:sortedBrands,search:brandSearch,value:brand,onSearch:setBrandSearch,onChange:value=>{setBrand(value);setPage(1);},onRetry:()=>setTick(t=>t+1),onSetup:cfg.canManageCache?()=>{setSetup(true);requestAnimationFrame(()=>{const heading=document.getElementById('sdd-brands-heading');heading?.focus();heading?.scrollIntoView({block:'start'});});}:null}),filter('สถานะสต็อก',status,setStatus,Object.entries(stock).map(([id,name])=>({id,name}))),!['current','expiring','upcoming'].includes(scope)&&filter('สถานะโปร',promotion,setPromotion,[['none','ไม่มีโปร'],['current','กำลังใช้'],['expiring','ใกล้หมดภายใน 24 ชั่วโมง'],['future','รอเริ่ม'],['expired','หมดอายุแล้ว'],['review','ต้องตรวจสอบ']].map(([id,name])=>({id,name}))),scope==='recent'?h('div',{className:'sdd-filter sdd-sort-fixed',role:'status'},h('span',null,'เรียงตามเวลาที่แก้ไข'),h('div',null,'ใหม่ → เก่า')):h('label',{className:'sdd-filter'},h('span',null,'เรียงตาม'),h('select',{'aria-label':'เรียงตาม',value:orderby+':'+order,onChange:e=>{const [field,direction]=e.target.value.split(':');setOrderby(field);setOrder(direction);setPage(1);}},[['name:asc','ชื่อสินค้า A–Z'],['name:desc','ชื่อสินค้า Z–A'],['sku:asc','SKU A–Z'],['sku:desc','SKU Z–A'],['regular_price:asc','ราคาต่ำไปสูง'],['regular_price:desc','ราคาสูงไปต่ำ']].map(([v,label])=>h('option',{key:v,value:v},label)))),),h('span',{className:'sdd-count','aria-live':'polite',title:'จำนวนสินค้าแม่ที่ตรงคำค้นและตัวกรอง ไม่นับตัวเลือกย่อย'},loading?'กำลังค้นหา…':h(wp.element.Fragment,null,'พบ ',h('strong',null,data.total.toLocaleString('th-TH')),' รายการ'))),
+ h('div',{className:'sdd-toolbar'},h('div',{className:'sdd-toolbar-search'},h('label',{className:'sdd-search'},h('span',null,'ค้นหาสินค้า'),h('input',{id:'sdd-catalog-search',value:search,onChange:e=>setSearch(e.target.value),maxLength:200,placeholder:data.brand_configured?'ชื่อสินค้า, SKU, แบรนด์ หรือ ID…':'ชื่อสินค้า, SKU หรือ ID…'})),search&&h('button',{className:'sdd-search-clear','aria-label':'ล้างคำค้นสินค้า',onClick:()=>setSearch('')},'×')),h('div',{className:'sdd-toolbar-actions'},h('button',{className:'sdd-filter-toggle','aria-expanded':filters,'aria-controls':'sdd-filter-options',onClick:()=>setFilters(v=>!v)},h('span',{'aria-hidden':true},filters?'▴ ':'▾ '),'ตัวกรอง'+([brand,status,promotion,source,promotionPost].filter(Boolean).length?' ('+[brand,status,promotion,source,promotionPost].filter(Boolean).length+')':'')),h('button',{className:'sdd-clear-filters',onClick:clearFilters,disabled:!selectedFilters.length&&!brandSearch&&!articleSearch},h('span',{'aria-hidden':true},'× '),'ล้างตัวกรอง')),h('div',{id:'sdd-filter-options',className:'sdd-filter-drawer',hidden:!filters},filter('แหล่งสินค้า',source,v=>{setSource(v);setPromotionPost('');setArticleSearch('');},[{id:'new_promotion',name:'ในบทความโปรโมชัน'}]),source==='new_promotion'&&h('label',{className:'sdd-filter sdd-article-search'},h('span',null,'ค้นหาบทความ'),h('input',{value:articleSearch,onChange:e=>setArticleSearch(e.target.value),placeholder:'ชื่อบทความหรือ ID…','aria-label':'ค้นหาบทความโปรโมชัน'})),source==='new_promotion'&&h('label',{className:'sdd-filter sdd-article-picker'},h('span',null,'บทความโปรโมชัน'),h('select',{'aria-label':'เลือกบทความโปรโมชัน',value:promotionPost,onChange:e=>{setPromotionPost(e.target.value);setPage(1);setPromoId(null);}},h('option',{value:''},'ทุกบทความ'),shownArticles.map(a=>h('option',{key:a.id,value:a.id},a.date+' · '+a.title+' (#'+a.id+')')))),h(CatalogBrandFilter,{configured:data.brand_configured,loading:brandsStatus==='loading'||(!data.server_time&&!error),error:brandsError||(!data.server_time?error:''),brands:sortedBrands,search:brandSearch,value:brand,onSearch:setBrandSearch,onChange:value=>{setBrand(value);setPage(1);},onRetry:()=>setTick(t=>t+1),onSetup:(cfg.canAdminister??cfg.canManageCache)?()=>{setSetup(true);requestAnimationFrame(()=>{const heading=document.getElementById('sdd-brands-heading');heading?.focus();heading?.scrollIntoView({block:'start'});});}:null}),filter('สถานะสต็อก',status,setStatus,Object.entries(stock).map(([id,name])=>({id,name}))),!['current','expiring','upcoming'].includes(scope)&&filter('สถานะโปร',promotion,setPromotion,[['none','ไม่มีโปร'],['current','กำลังใช้'],['expiring','ใกล้หมดภายใน 24 ชั่วโมง'],['future','รอเริ่ม'],['expired','หมดอายุแล้ว'],['review','ต้องตรวจสอบ']].map(([id,name])=>({id,name}))),scope==='recent'?h('div',{className:'sdd-filter sdd-sort-fixed',role:'status'},h('span',null,'เรียงตามเวลาที่แก้ไข'),h('div',null,'ใหม่ → เก่า')):h('label',{className:'sdd-filter'},h('span',null,'เรียงตาม'),h('select',{'aria-label':'เรียงตาม',value:orderby+':'+order,onChange:e=>{const [field,direction]=e.target.value.split(':');setOrderby(field);setOrder(direction);setPage(1);}},[['name:asc','ชื่อสินค้า A–Z'],['name:desc','ชื่อสินค้า Z–A'],['sku:asc','SKU A–Z'],['sku:desc','SKU Z–A'],['regular_price:asc','ราคาต่ำไปสูง'],['regular_price:desc','ราคาสูงไปต่ำ']].map(([v,label])=>h('option',{key:v,value:v},label)))),),h('span',{className:'sdd-count','aria-live':'polite',title:'จำนวนสินค้าแม่ที่ตรงคำค้นและตัวกรอง ไม่นับตัวเลือกย่อย'},loading?'กำลังค้นหา…':h(wp.element.Fragment,null,'พบ ',h('strong',null,data.total.toLocaleString('th-TH')),' รายการ'))),
  resultsMatch&&data.exact_sku?.type==='variation'&&h('div',{className:'sdd-recent-note'},h('strong',null,'ตัวเลือกตรง SKU '+data.exact_sku.sku),' · '+data.exact_sku.name+(data.exact_sku.attributes?' · '+data.exact_sku.attributes:''),' ',h('button',{type:'button',onClick:()=>openDashboardProduct(data.exact_sku.id,'regular_price')},'เปิดตัวเลือกนี้')),
  selectedFilters.length>0&&h('div',{className:'sdd-filter-chips','aria-label':'ตัวกรองที่เลือก'},selectedFilters.map(f=>h('button',{key:f.id,'aria-label':'ล้าง '+f.label,onClick:()=>{f.clear();setPage(1);}},f.label,h('span',{'aria-hidden':true},' ×')))),
  source==='new_promotion'&&h('div',{className:'sdd-recent-note',role:'note'},promotionPost?'แสดงสินค้าในบทความที่เลือก · ':'แสดงสินค้าจากทุกบทความที่เผยแพร่ รวมบทความเก่า · ','นับเฉพาะสินค้าที่ระบุรหัสหรือลิงก์ไว้ในบทความ',promotionPost&&articles.find(a=>a.id===promotionPost)&&h(wp.element.Fragment,null,' · ',h('a',{href:articles.find(a=>a.id===promotionPost).url,target:'_blank',rel:'noopener noreferrer'},'เปิดบทความ ↗')),articlesError&&h('span',{role:'alert'},' · โหลดรายชื่อบทความไม่ได้: '+articlesError)),
@@ -2662,6 +2722,8 @@ function App(){
  h('div',{id:'sdd-catalog-results',className:'sdd-tablewrap'+(loading?' is-loading':''),role:'tabpanel','aria-labelledby':'sdd-catalog-tab-'+scope,'aria-description':'ตารางเลื่อนได้แนวนอนเพื่อดูทุกคอลัมน์',tabIndex:0,'aria-busy':loading},h('table',null,h('thead',null,h('tr',null,[cfg.canBulk?'เลือก / รูป':'รูป','สินค้า / SKU','ราคาปกติ','ราคาโปรที่บันทึก','สต็อก','โปรโมชั่น','จัดการ'].map(label=>h('th',{key:label,scope:'col',className:label==='จัดการ'?'sdd-action-heading':label==='ราคาปกติ'||label==='ราคาโปรที่บันทึก'?'sdd-price-heading':label==='สต็อก'||label==='โปรโมชั่น'?'sdd-status-heading':''},label)))),h('tbody',null,resultsMatch&&data.items.map(row=>h(ProductGroup,{key:row.id,row,context,onSaved:saved,promoId,onPromo:setPromoId,onAudit:id=>{setAuditOptions(null);setAuditProduct(id);},onOpen:openDashboardProduct,canWrite:canWriteCatalog,bulkSelection,onSelectBulk:cfg.canBulk?selectBulk:undefined})),(!resultsMatch||!data.items.length)&&h('tr',null,h('td',{colSpan:7,className:'sdd-empty sdd-catalog-empty'},h('div',{className:'sdd-catalog-empty-content'},h('span',{className:'sdd-catalog-empty-icon','aria-hidden':true},'⌕'),h('strong',null,(loading||(!resultsMatch&&!error))?'กำลังโหลดรายการ…':error?'ยังโหลดรายการไม่ได้':!query&&!selectedFilters.length&&['current','expiring','upcoming'].includes(scope)?'ยังไม่มีโปรชั่วคราวในสถานะนี้':'ไม่พบสินค้าตามคำค้นหรือตัวกรอง'),h('p',null,(loading||(!resultsMatch&&!error))?'กรุณารอสักครู่':error?'กดรีเฟรชเพื่อลองโหลดข้อมูลอีกครั้ง':query||selectedFilters.length?'ลองเปลี่ยนคำค้นหรือล้างตัวกรองเพื่อดูรายการเพิ่มเติม':'เลือกสถานะอื่น หรือกลับไปดูสินค้าทั้งหมดได้'),resultsMatch&&!loading&&!error&&h('button',{type:'button',className:'sdd-secondary',onClick:()=>{if(query||selectedFilters.length){clearFilters();setSearch('');}else{setScope('all');setPage(1);setPromoId(null);}}},query||selectedFilters.length?'ล้างคำค้นและตัวกรอง':'ดูสินค้าทั้งหมด'))))))),
  h('nav',{className:'sdd-pagination','aria-label':'แบ่งหน้าสินค้า'},h('button',{disabled:page<=1||loading,onClick:()=>setPage(p=>p-1)},'← ก่อนหน้า'),h('span',null,'หน้า '+page+' / '+Math.max(1,data.pages)),h('button',{disabled:page>=data.pages||loading,onClick:()=>setPage(p=>p+1)},'ถัดไป →'),h('span',{className:'sdd-spacer'}),h('label',null,'รายการต่อหน้า ',h('select',{value:size,onChange:e=>{setSize(Number(e.target.value));setPage(1);}},[20,50,100].map(n=>h('option',{key:n,value:n},n))))))),confirmation&&h(Confirmation,{key:confirmation.text,request:confirmation,onDone:answer=>{const current=confirmation;setConfirmation(null);current.resolve(answer);}}));
 }
-if(cfg.debugPage){wp.element.createRoot(document.getElementById('sdd-root')).render(h(DebugPage));}
+function aiLink(){return cfg.aiAssets&&cfg.canImportPromotions&&h('a',{className:'sdd-secondary sdd-ai-link',href:cfg.workspaceUrl+'&ai=import'},'✦ นำเข้าราคาด้วย AI');}
+if(cfg.aiAssets&&window.SDDAI&&new URLSearchParams(location.search).has('ai')){wp.element.createRoot(document.getElementById('sdd-root')).render(h(window.SDDAI,{api,cfg}));}
+else if(cfg.debugPage){wp.element.createRoot(document.getElementById('sdd-root')).render(h(DebugPage));}
 else {wp.element.createRoot(document.getElementById('sdd-root')).render(h(App));}
 })();

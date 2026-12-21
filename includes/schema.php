@@ -145,19 +145,19 @@ final class Schema {
     public static function grantRoleCapabilities(): void {
         $administrator = get_role('administrator');
         if ($administrator) {
-            foreach (['sdd_view_products', 'sdd_edit_products', 'sdd_manage_settings', 'sdd_view_audit', 'sdd_view_system_logs', 'sdd_bulk_edit', 'sdd_rollback'] as $cap) { $administrator->add_cap($cap); }
+            foreach (['sdd_view_products', 'sdd_edit_products', 'sdd_manage_settings', 'sdd_view_audit', 'sdd_view_system_logs', 'sdd_bulk_edit', 'sdd_rollback', 'sdd_manage_cache'] as $cap) { $administrator->add_cap($cap); }
         }
         $shopManager = get_role('shop_manager');
         if ($shopManager) {
-            foreach (['sdd_view_products', 'sdd_edit_products', 'sdd_manage_settings', 'sdd_view_audit', 'sdd_view_system_logs', 'sdd_bulk_edit', 'sdd_rollback'] as $cap) { $shopManager->add_cap($cap); }
+            foreach (['sdd_view_products', 'sdd_edit_products', 'sdd_manage_settings', 'sdd_view_audit', 'sdd_view_system_logs', 'sdd_bulk_edit', 'sdd_rollback', 'sdd_manage_cache'] as $cap) { $shopManager->add_cap($cap); }
         }
     }
     /** One-time upgrade migration for sites where plugin updates did not run the activation hook. */
     public static function upgradeRoleCapabilities(): void {
-        if (!current_user_can('manage_options') || get_option('sdd_role_caps_version') === '1') { return; }
+        if (!current_user_can('manage_options') || get_option('sdd_role_caps_version') === '2') { return; }
         if (!get_role('administrator') || !get_role('shop_manager')) { return; }
         self::grantRoleCapabilities();
-        update_option('sdd_role_caps_version', '1', false);
+        update_option('sdd_role_caps_version', '2', false);
         wp_get_current_user()->get_role_caps();
     }
     public static function ready(bool $version = true): bool {

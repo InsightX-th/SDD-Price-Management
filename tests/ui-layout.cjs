@@ -52,12 +52,15 @@ test('CSV review puts blocking rows first and prevents partial confirmation',()=
  assert.equal(parts.find(n=>n.type==='button'&&text(n)==='ยืนยันตั้งโปร 2 รายการ').props.disabled,true);
 });
 
-test('catalog and promotion calendar both show the CSV entry for allowed users',()=>{
- const ui=setup([],{canImportPromotions:true,canSettings:true});
+test('catalog and calendar retire CSV entry and keep AI Price Import',()=>{
+ const ui=setup([],{canImportPromotions:true,canSettings:true,aiAssets:'/assets/pdfjs/',workspaceUrl:'/workspace'});
  for(const view of [ui.App(),ui.PromotionCalendar({})]){
-  assert.ok(nodes(view).some(n=>n.type==='button'&&(n.props['aria-label']||text(n))==='นำเข้าโปรจาก CSV'));
+  assert.equal(nodes(view).some(n=>n.type==='button'&&(/นำเข้า.*CSV/.test(n.props['aria-label']||text(n)))),false);
+  assert.ok(nodes(view).some(n=>n.type==='a'&&n.props.href==='/workspace&ai=import'));
  }
- assert.equal(nodes(setup().App()).some(n=>n.type==='button'&&(n.props['aria-label']||text(n))==='นำเข้าโปรจาก CSV'),false);
+ const recovery=ui.PromotionImport({recoveryOnly:true,onClose:()=>{},onComplete:()=>{}});
+ assert.equal(nodes(recovery).some(n=>n.type==='input'&&n.props.type==='file'),false);
+ assert.match(text(recovery),/ดูชุดนำเข้าเดิม/);
 });
 test('CSV review shows detected full title with an override and separates unresolved products',()=>{
  const inferred={row:2,id:40,input:'acs 1200s',name:'SOUNDVISION ACS-1200S',method:'model',before:'100',price:'80',after:'100',from:'2026-12-01 09:00',until:'2026-12-08 23:59'};

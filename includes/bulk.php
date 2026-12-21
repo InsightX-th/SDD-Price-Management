@@ -232,8 +232,11 @@ final class Bulk {
                 if (!empty($item['price_warning']) && !in_array('large_change',$in['acknowledgements'],true)) { return Policy::warningError(); }
             }
             $ops=Schema::table('operations');
-            $recorded=$wpdb->get_var($wpdb->prepare("SELECT reason FROM $ops WHERE operation_id=%s",$id));
-            if ($wpdb->last_error) { return API::error('status_unavailable','อ่านเหตุผลชุดเดิมไม่ได้',503); }
+            $record=$wpdb->get_row($wpdb->prepare("SELECT reason FROM $ops WHERE operation_id=%s",$id),ARRAY_A);
+            if ($wpdb->last_error || !$record) { return API::error('status_unavailable','อ่านเหตุผลชุดเดิมไม่ได้',503); }
+            // wpdb::get_var collapses an empty string to null. Preserve an already
+            // confirmed empty reason when resuming after a recoverable lock error.
+            $recorded=$record['reason'];
             if ($recorded===null) {
                 if ($wpdb->query($wpdb->prepare("UPDATE $ops SET reason=CONVERT(UNHEX(%s) USING utf8mb4) WHERE operation_id=%s AND reason IS NULL AND IS_USED_LOCK(%s)=CONNECTION_ID()",bin2hex($reason),$id,$lock))!==1) { throw new \RuntimeException('Unable to save batch reason.'); }
             } else { $reason=$recorded; }

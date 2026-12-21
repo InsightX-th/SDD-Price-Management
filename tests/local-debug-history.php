@@ -31,7 +31,7 @@ function debugRequest(string $method, string $path, array $query = [], ?array $b
 
 debugUser((int)get_user_by('login', 'fixtureadmin')->ID);
 DebugHistory::migrate();
-debugCheck(get_option('sdd_debug_schema_version') === '2', 'Debug migration creates isolated storage');
+debugCheck(get_option('sdd_debug_schema_version') === '3', 'Debug migration creates isolated storage');
 debugCheck(debugRequest('GET', 'debug/rest')->get_data()['enabled'] === false, 'REST starts disabled');
 debugCheck(debugRequest('GET', 'session')->get_status() === 200, 'normal session API works');
 debugCheck(debugRequest('GET', 'debug/rest')->get_data()['items'] === [], 'disabled REST does not log');
@@ -147,7 +147,7 @@ delete_option('sdd_cf_probe_after');
 update_option('sdd_debug_schema_version','unavailable',false);
 $reject = debugRequest('POST',$purgeAllRoute,[],['hostname'=>'fixture.test']);
 debugCheck($reject->get_status()===503 && $httpCalls===$beforeAll, 'Zone-wide purge does not send without a history entry');
-update_option('sdd_debug_schema_version','2',false);
+update_option('sdd_debug_schema_version','3',false);
 delete_option('sdd_cf_probe_after');
 $payload = null;
 add_filter('pre_http_request', static function ($pre,$args,$url) use (&$payload) {
@@ -164,11 +164,11 @@ debugCheck(debugRequest('POST',$purgeAllRoute,[],['hostname'=>'fixture.test'])->
 
 $manager = get_user_by('login', 'fixturemanager')->ID ?? wp_insert_user(['user_login' => 'fixturemanager', 'user_pass' => wp_generate_password(), 'role' => 'shop_manager']);
 debugUser((int)$manager);
-debugCheck(debugRequest('GET', 'debug/rest')->get_status() === 200 && debugRequest('GET', 'debug/cloudflare')->get_status() === 403
+debugCheck(debugRequest('GET', 'debug/rest')->get_status() === 200 && debugRequest('GET', 'debug/cloudflare')->get_status() === 200
     && debugRequest('POST', 'debug/rest', [], ['enabled' => false])->get_status() === 403
-    && debugRequest('GET', 'cache-backlog')->get_status() === 403
-    && debugRequest('GET', $probeRoute)->get_status() === 403
-    && debugRequest('POST',$purgeAllRoute,[],['hostname'=>'fixture.test'])->get_status()===403, 'shop manager can read REST history only');
+    && debugRequest('GET', 'cache-backlog')->get_status() === 200
+    && debugRequest('GET', $probeRoute)->get_status() === 404
+    && debugRequest('POST',$purgeAllRoute,[],['hostname'=>'wrong.fixture.test'])->get_status()===400, 'shop manager has equal Cloudflare access while REST logging remains administrator-only');
 $customer = get_user_by('login', 'fixturecustomer')->ID ?? wp_insert_user(['user_login' => 'fixturecustomer', 'user_pass' => wp_generate_password(), 'role' => 'customer']);
 debugUser((int)$customer);
 debugCheck(debugRequest('GET', 'debug/rest')->get_status() === 403 && debugRequest('GET', 'debug/cloudflare')->get_status() === 403, 'customer cannot read either history');

@@ -51,6 +51,9 @@ $check(is_wp_error(Bulk::execute($batch['operation_id'],$execute))&&Writer::fres
 $execute['acknowledgements'][]='large_change';
 $require(Bulk::execute($batch['operation_id'],$execute));
 $check(Writer::fresh($pid)->get_price('edit')==='5000','confirmed bulk price at threshold');
+$retired=Sales::importPreview(new WP_REST_Request('POST','/sdd/v1/promotion-import'));
+$check(is_wp_error($retired)&&$retired->get_error_code()==='csv_import_retired'&&$retired->get_error_data()['status']===410,
+    'new legacy CSV upload is retired');
 $csv=new ReflectionMethod(Sales::class,'previewCsv');
 foreach(['temporary','permanent'] as $mode){
     $id=$make();
@@ -65,6 +68,14 @@ $bulkId=$make();
 $preview=$require(Sales::bulkCreatePreview(['start'=>'now','end'=>wp_date('Y-m-d\\TH:i',time()+3600),
     'rows'=>[['id'=>(string)$bulkId,'price'=>'1000']]]));
 $check(!empty($preview['rows'][0]['price_warning'])&&is_wp_error(Sales::importConfirm($preview['batch'],$preview['revision'])),'new bulk promotion blocked');
+$completed=$require(Sales::importConfirm($preview['batch'],$preview['revision'],true));
+$bulkPlan=$require(Sales::listing($bulkId))['items'][0];
+$check($completed['status']==='completed'&&$completed['count']===1&&$bulkPlan['status']==='pending',
+    'bulk temporary promotion confirmation remains available');
+Sales::tick($bulkPlan['id']);
+$check(Writer::fresh($bulkId)->get_price('edit')==='1000','bulk promotion starts through existing scheduler');
+$require(Sales::cancel($bulkId,$bulkPlan['id'],['confirmed'=>true,'expected_status'=>'active']));
+$check(Writer::fresh($bulkId)->get_price('edit')==='10000','bulk promotion restores original price');
 $manager=wp_insert_user(['user_login'=>'manager-'.wp_generate_uuid4(),'role'=>'shop_manager','user_pass'=>wp_generate_password()]);
 wp_set_current_user($manager);
 $pid=$make();
