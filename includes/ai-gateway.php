@@ -58,6 +58,7 @@ final class AIGateway {
         return ['paired'=>$paired,'online'=>$online,'ready'=>$paired&&!empty($d['config']),
             'ai_online'=>$online&&($d['ai']??false),'paused'=>$online&&($d['paused']??false),
             'name'=>$d['name']??'','version'=>$d['version']??'','last_seen'=>(int)($d['seen']??0),
+            'worker_issue'=>$d['worker_issue']??'',
             'site'=>home_url('/'),'protocol'=>self::VERSION,'history'=>$history,
             'download'=>is_file(dirname(__DIR__).'/assets/gateway/SoundDD-AI-Gateway.dmg')?plugins_url('assets/gateway/SoundDD-AI-Gateway.dmg',SDD_FILE):'']+$stats;
     }
@@ -164,18 +165,81 @@ final class AIGateway {
         $d=self::device();$config=(string)($in['config']??'');
         if ($config!==''&&!preg_match('/^[a-f0-9-]{36}$/D',$config)) throw new \RuntimeException('การตั้งค่า Gateway ไม่ถูกต้อง');
         $d['config']=$config;$d['seen']=time();$d['ai']=($in['ai']??false)===true;$d['paused']=($in['paused']??false)===true;
+        $d['phase_reporting']=($in['phase_reporting']??false)===true;
+        $issue=(string)($in['worker_issue']??'');
+        $d['worker_issue']=preg_match('/^(?:http_[1-5][0-9]{2}|network|timeout|invalid|auth)$/D',$issue)?$issue:'';
+        if (!empty($in['version'])) $d['version']=mb_substr(sanitize_text_field($in['version']),0,32);
         update_option(self::OPTION,$d,false);
         return ['ok'=>true,'enabled'=>AIClient::settings()['transport']==='gateway','model'=>AIClient::settings()['model']];
     }
     private static function insert(string $id,string $job,int $revision,int $actor,string $kind,string $dest,int $expires,array $request=[]):void {
         global $wpdb;
         $sql=$wpdb->prepare('INSERT IGNORE INTO '.self::table().' (id,job,revision,actor,kind,destination,state,available,expires,payload,result) VALUES (%s,%s,%d,%d,%s,%s,%s,%d,%d,%s,%s)',
-            $id,$job,$revision,$actor,$kind,$dest,'queued',time(),$expires,wp_json_encode($request),'');
+            $id,$job,$revision,$actor,$kind,$dest,'queued',time(),$expires,wp_json_encode($request),wp_json_encode(['queued_at'=>time(),'phase'=>'queued','phase_at'=>time()]));
         if ($wpdb->query($sql)===false) throw new \RuntimeException('บันทึกคิว Gateway ไม่สำเร็จ');
     }
     public static function queue(array $job):void {
         $id=hash('sha256',$job['id'].'|'.$job['revision']);
         self::insert($id,$job['id'],$job['revision'],$job['actor'],'import',$job['destination'],$job['expires']);
+    }
+    private static function taskId(array $job):string {return hash('sha256',$job['id'].'|'.$job['revision']);}
+    private static function telemetry(array $row):array {
+        $data=json_decode($row['result'],true);
+        return is_array($data)?$data:[];
+    }
+    public static function resume(array $job):void {
+        global $wpdb;
+        self::queue($job);
+        $row=self::find(self::taskId($job));
+        if (!$row||$row['destination']!==self::destination()) return;
+        if ($row['state']==='queued') {
+            // A manual retry may end the backoff, but cannot reset its attempt count.
+            if ($wpdb->query($wpdb->prepare('UPDATE '.self::table()." SET available=%d WHERE id=%s AND state='queued' AND available>%d",time(),$row['id'],time()))===false) throw new \RuntimeException('บันทึกคิว Retry ไม่สำเร็จ');
+        } elseif (in_array($row['state'],['cancelled','completed','failed'],true)) {
+            // The caller verifies the current draft revision and holds its lock.
+            self::update($row['id'],['state'=>'queued','available'=>time(),'attempt'=>0,'lease'=>'','lease_until'=>0,
+                'result'=>wp_json_encode(['queued_at'=>time(),'phase'=>'queued','phase_at'=>time()])]);
+        }
+    }
+    /** A user sees only their own job; other queue items are represented by a count. */
+    public static function progress(array $job):array {
+        global $wpdb;
+        $now=time();$status=self::status();$s=AIClient::settings();
+        $row=self::find(self::taskId($job));$meta=$row?self::telemetry($row):[];
+        $state=$row['state']??'missing';
+        $leased=$state==='leased'&&(int)$row['lease_until']>$now;
+        $retry=$state==='queued'&&(int)$row['available']>$now;
+        $changed=$job['destination']!==self::destination()||$s['transport']!=='gateway'||!$s['enabled'];
+        $stage=match(true) {
+            $changed=>'destination_changed',
+            !$status['ready']=>'unpaired',
+            !$status['online']=>'offline',
+            $state==='missing'=>'missing',
+            $leased=>in_array($meta['phase']??'',['analyzing','reporting'],true)?$meta['phase']:'claimed',
+            $state==='leased'=>'lease_expired',
+            $status['paused']=>'paused',
+            !$status['ai_online']=>'ai_offline',
+            $retry=>'retry_wait',
+            $state==='queued'&&!empty($status['worker_issue'])=>'claim_error',
+            $state==='queued'=>'queued',
+            default=>'stale'
+        };
+        $ahead=0;
+        if ($state==='queued'&&!$retry) {
+            $ahead=(int)$wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM '.self::table()." WHERE id<>%s AND expires>%d AND ((state='leased' AND lease_until>%d) OR (state='queued' AND available<=%d AND (available<%d OR (available=%d AND id<%s))))",
+                $row['id'],$now,$now,$now,(int)$row['available'],(int)$row['available'],$row['id']));
+            if ($stage==='queued'&&$ahead>0) $stage='waiting_turn';
+        }
+        return array_intersect_key($status,array_flip(['ready','online','ai_online','paused','last_seen','worker_issue']))+[
+            'destination_changed'=>$changed,'stage'=>$stage,'state'=>$state,'ahead'=>$ahead,'attempt'=>(int)($row['attempt']??0),
+            'max_attempts'=>self::ATTEMPTS,'queued_at'=>(int)($meta['queued_at']??$row['available']??0),
+            'claimed_at'=>(int)($meta['claimed_at']??0),'phase_at'=>(int)($meta['phase_at']??0),
+            'last_activity'=>(int)($meta['last_activity']??$meta['phase_at']??0),'last_error'=>(string)($meta['last_error']??''),
+            'retry_at'=>$retry?(int)$row['available']:0,'lease_until'=>$state==='leased'?(int)$row['lease_until']:0,
+            'server_time'=>$now,'timeout'=>(int)$s['timeout'],
+            'chunk_total'=>(int)($meta['chunk']['total']??$job['pages'][$job['done']]['chunk_total']??0),
+            'chunk_done'=>(int)($job['pages'][$job['done']]['chunk_done']??0),
+            'chunk_from'=>(int)($meta['chunk']['start']??0),'chunk_to'=>(int)($meta['chunk']['end']??0)];
     }
     public static function cancel(string $job):void {
         global $wpdb;
@@ -220,7 +284,10 @@ final class AIGateway {
     private static function retry(array $row,string $message):void {
         if ((int)$row['attempt']>=self::ATTEMPTS) {self::terminal($row,null,null,$message);return;}
         global $wpdb;
-        if ($wpdb->update(self::table(),['state'=>'queued','lease'=>'','lease_until'=>0,'available'=>time()+15*(2**max(0,(int)$row['attempt']-1))],
+        $meta=self::telemetry($row);
+        $meta['phase']='retry_wait';$meta['phase_at']=time();$meta['last_error']=$message;
+        if ($wpdb->update(self::table(),['state'=>'queued','lease'=>'','lease_until'=>0,'available'=>time()+15*(2**max(0,(int)$row['attempt']-1)),
+            'result'=>wp_json_encode($meta)],
             ['id'=>$row['id'],'state'=>'leased','lease'=>$row['lease']])===false) throw new \RuntimeException('บันทึกคิว Retry ไม่สำเร็จ');
     }
     private static function claim():array {
@@ -236,7 +303,12 @@ final class AIGateway {
             $request=self::request($row);
             if (!$request) {self::terminal($row,null,null,'งานหรือการตั้งค่า Gateway เปลี่ยน กรุณาสร้างงานใหม่');continue;}
             $lease=bin2hex(random_bytes(32));
-            $changed=$wpdb->update($table,['state'=>'leased','lease'=>$lease,'lease_until'=>$now+max(90,(int)$request['timeout']+30),'attempt'=>(int)$row['attempt']+1],
+            $meta=self::telemetry($row);$meta['claimed_at']=$now;$meta['phase']='claimed';$meta['phase_at']=$now;$meta['last_activity']=$now;
+            if (isset($request['chunk'])) $meta['chunk']=$request['chunk'];else unset($meta['chunk']);
+            // New clients acknowledge receipt before invoking AI. Legacy clients keep their existing lease window.
+            $initialLease=!empty($d['phase_reporting'])?60:max(90,(int)$request['timeout']+30);
+            $changed=$wpdb->update($table,['state'=>'leased','lease'=>$lease,'lease_until'=>$now+$initialLease,'attempt'=>(int)$row['attempt']+1,
+                'result'=>wp_json_encode($meta)],
                 ['id'=>$row['id'],'state'=>'queued']);
             if ($changed===false) throw new \RuntimeException('จองคิว Gateway ไม่สำเร็จ');
             if ($changed!==1) continue;
@@ -267,7 +339,11 @@ final class AIGateway {
                     self::terminal($row,null,null,'การตั้งค่า Gateway เปลี่ยน กรุณาสร้างงานใหม่');return ['accepted'=>false];
                 }
                 if ($action==='renew') {
-                    self::update($row['id'],['lease_until'=>time()+90]);return ['accepted'=>true];
+                    $meta=self::telemetry($row);$phase=(string)($in['phase']??'');
+                    if (!in_array($phase,['analyzing','reporting'],true)) $phase=($meta['phase']??'')==='reporting'?'reporting':'analyzing';
+                    if (($meta['phase']??'')!==$phase) {$meta['phase']=$phase;$meta['phase_at']=time();}
+                    $meta['last_activity']=time();
+                    self::update($row['id'],['lease_until'=>time()+90,'result'=>wp_json_encode($meta)]);return ['accepted'=>true];
                 }
                 if ($action==='fail') {
                     $reason=match($in['reason']??''){

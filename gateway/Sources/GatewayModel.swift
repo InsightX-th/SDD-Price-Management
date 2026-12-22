@@ -14,6 +14,9 @@ final class GatewayModel: ObservableObject {
     @Published var aiOnline = false
     @Published var paused = false
     @Published var activeJob: String?
+    @Published var activePhase = ""
+    @Published var startedAt: Date?
+    @Published var workerIssue = ""
     @Published var pageProgress: Double?
     @Published var selectedModel = ""
     @Published var availableModels: [String] = []
@@ -35,6 +38,7 @@ final class GatewayModel: ObservableObject {
     private var configID: String
     private var savedURL: String
     private var lastProbe = Date.distantPast
+    private var taskPhase = ""
 
     init() {
         site = defaults.string(forKey: "site") ?? "https://sounddd.shop"
@@ -52,18 +56,19 @@ final class GatewayModel: ObservableObject {
         if !paired { return "ยังไม่เชื่อมต่อ" }
         if paused { return "พักการทำงาน" }
         if activeJob != nil { return "กำลังประมวลผล" }
-        if online && aiOnline { return "พร้อมใช้งาน" }
+        if online && aiOnline && workerIssue.isEmpty { return "พร้อมใช้งาน" }
+        if !workerIssue.isEmpty { return "ตรวจการเชื่อมต่อเว็บไซต์" }
         return "รอการเชื่อมต่อ"
     }
     var symbol: String {
         if activeJob != nil { return "arrow.triangle.2.circlepath.circle.fill" }
-        if online && aiOnline && !paused { return "checkmark.circle.fill" }
+        if online && aiOnline && !paused && workerIssue.isEmpty { return "checkmark.circle.fill" }
         return "circle.dashed"
     }
     var tint: Color {
         if paused { return .orange }
         if activeJob != nil { return .blue }
-        return online && aiOnline ? .green : paired ? .orange : .secondary
+        return online && aiOnline && workerIssue.isEmpty ? .green : paired ? .orange : .secondary
     }
     private func report(_ text: String, error: Bool = false) {
         message = text; self.error = error
@@ -125,12 +130,27 @@ final class GatewayModel: ObservableObject {
         guard activeJob == nil && !busy && !claiming else { return }
         loop?.cancel(); loop = nil
         secrets.remove("gateway-token"); token = nil
-        paired = false; online = false; paused = false
+        paired = false; online = false; paused = false; workerIssue = ""
         report("ยกเลิกการเชื่อมต่อบน Mac แล้ว กรุณายกเลิกอุปกรณ์ที่เว็บไซต์ก่อนจับคู่ใหม่")
     }
     func togglePause() {
         paused.toggle()
         report(paused ? "พักการรับงานใหม่" : "กลับมารับงานใหม่แล้ว")
+    }
+    func reconnect() {
+        guard paired && !claiming && activeJob == nil && !busy else { return }
+        loop?.cancel(); loop = nil; start()
+    }
+    private func issue(_ error: Error) -> String {
+        if let error = error as? URLError { return error.code == .timedOut ? "timeout" : "network" }
+        if let error = error as? GatewayError {
+            switch error {
+            case .status(let code): return "http_\(code)"
+            case .gatewayAuth: return "auth"
+            default: return "invalid"
+            }
+        }
+        return "invalid"
     }
     private func start() {
         guard loop == nil else { return }
@@ -139,12 +159,13 @@ final class GatewayModel: ObservableObject {
     private func heartbeat() async throws {
         guard let token else { throw GatewayError.credentials }
         let result = try await client.website(site, action: "heartbeat", token: token,
-            body: ["protocol": GatewayClient.protocolVersion, "config": configured ? configID : "", "ai": aiOnline, "paused": paused])
+            body: ["protocol": GatewayClient.protocolVersion, "config": configured ? configID : "", "ai": aiOnline, "paused": paused,
+                   "phase_reporting": true, "worker_issue": workerIssue, "version": GatewayClient.version])
         online = true; updatedAt = Date()
         selectedModel = result["model"] as? String ?? ""
     }
     private func probe() async {
-        guard configured, let key = localKey, Date().timeIntervalSince(lastProbe) > 60, !busy else { return }
+        guard configured, let key = localKey, Date().timeIntervalSince(lastProbe) > (aiOnline ? 60 : 15), !busy else { return }
         lastProbe = Date()
         do { availableModels = try await client.models(savedURL, key: key); aiOnline = !availableModels.isEmpty }
         catch { if aiOnline { report("Local AI ขาดการเชื่อมต่อ", error: true) }; aiOnline = false }
@@ -160,6 +181,7 @@ final class GatewayModel: ObservableObject {
                     do { result = try await client.website(site, action: "claim", token: token, body: [:]) }
                     catch { claiming = false; throw error }
                     claiming = false
+                    if !workerIssue.isEmpty { workerIssue = ""; report("กลับมารับคิวเว็บไซต์ได้แล้ว") }
                     if let task = result["task"] as? [String: Any], !Task.isCancelled {
                         await process(task, token: token)
                         continue
@@ -168,13 +190,14 @@ final class GatewayModel: ObservableObject {
                 try await Task.sleep(nanoseconds: 15_000_000_000)
             } catch {
                 if Task.isCancelled { return }
-                if online { report("ขาดการเชื่อมต่อเว็บไซต์ · \(error.localizedDescription)", error: true) }
-                online = false
-                if let problem = error as? GatewayError, case .status(403) = problem {
-                    report("สิทธิ์ Gateway ถูกยกเลิก กรุณายกเลิกการเชื่อมต่อและจับคู่ใหม่", error: true)
-                    return
+                let nextIssue = issue(error)
+                if workerIssue != nextIssue {
+                    report("ติดต่อคิวเว็บไซต์ไม่สำเร็จ · \(error.localizedDescription) · จะลองใหม่อัตโนมัติ", error: true)
                 }
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                workerIssue = nextIssue; online = false
+                // Transient HTTP failures must not leave the worker permanently stopped.
+                let delay: UInt64 = nextIssue == "auth" ? 60 : 15
+                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
             }
         }
     }
@@ -188,50 +211,85 @@ final class GatewayModel: ObservableObject {
            let total = display["total"] as? Int, total > 0 {
             activeJob = "\(name) · หน้า \(page) / \(total)"
             pageProgress = Double(page - 1) / Double(total)
+            if let chunk = display["chunk"] as? Int, let chunks = display["chunks"] as? Int, chunks > 1 {
+                activeJob = "\(name) · หน้า \(page)/\(total) · ช่วง \(chunk)/\(chunks)"
+                pageProgress = (Double(page - 1) + Double(chunk - 1) / Double(chunks)) / Double(total)
+            }
         }
-        defer { activeJob = nil; pageProgress = nil }
+        activePhase = "กำลังยืนยันรับงาน"; startedAt = Date()
+        defer { activeJob = nil; pageProgress = nil; activePhase = ""; startedAt = nil; taskPhase = "" }
         let identity: [String: Any] = ["id": id, "lease": lease]
+        do {
+            let ack = try await client.website(site, action: "renew", token: token, body: identity.merging(["phase":"analyzing"]) { _, new in new })
+            guard ack["accepted"] as? Bool == true else { report("งานหมดอายุหรือถูกยกเลิก"); return }
+        } catch {
+            workerIssue = issue(error); online = false
+            report("ยืนยันรับงานไม่สำเร็จ · \(error.localizedDescription)", error: true)
+            return
+        }
+        activePhase = "DGX Spark กำลังวิเคราะห์"
         let inference = Task { try await client.inference(savedURL, key: key, descriptor: descriptor) }
+        taskPhase = "analyzing"
         let renewal = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
                 guard !Task.isCancelled, let self else { return }
                 do {
                     try await self.heartbeat()
-                    let response = try await self.client.website(self.site, action: "renew", token: token, body: identity)
+                    let response = try await self.client.website(self.site, action: "renew", token: token, body: identity.merging(["phase":self.taskPhase]) { _, new in new })
                     if response["accepted"] as? Bool == false { inference.cancel(); return }
-                } catch { self.online = false }
+                } catch { self.online = false; self.workerIssue = self.issue(error) }
             }
         }
         defer { renewal.cancel(); inference.cancel() }
         let started = Date()
         var body = identity
         var action = "complete"
+        var inferenceOK = false
         do {
             let (status, result) = try await inference.value
             body["status"] = status; body["data"] = result
             body["ms"] = Int(Date().timeIntervalSince(started) * 1000)
-            aiOnline = status == 200
+            inferenceOK = status == 200
+            // HTTP replies prove the local endpoint was reached; server-side backoff handles busy inference.
+            aiOnline = ![401,403].contains(status)
         } catch {
-            action = "fail"; aiOnline = false
+            action = "fail"
             if let urlError = error as? URLError {
+                if urlError.code != .timedOut { aiOnline = false }
                 body["reason"] = urlError.code == .timedOut ? "timeout" : "network"
             } else if let issue = error as? GatewayError, case .tooLarge = issue {
                 body["reason"] = "size"
             } else { body["reason"] = "invalid" }
         }
+        taskPhase = "reporting"; activePhase = "กำลังส่งผลกลับเว็บไซต์"
+        // Report this phase before posting the potentially large result.
+        if let ack = try? await client.website(site, action: "renew", token: token, body: identity.merging(["phase":self.taskPhase]) { _, new in new }),
+           ack["accepted"] as? Bool == false { report("งานหมดอายุหรือถูกยกเลิก"); return }
         // Retain the result only in memory. Re-sending a completed lease is idempotent.
         for attempt in 0..<3 {
             if Task.isCancelled { return }
             do {
                 let response = try await client.website(site, action: action, token: token, body: body)
                 if response["accepted"] as? Bool == true {
-                    if aiOnline { processed += 1; report("ส่งผล AI กลับเว็บไซต์แล้ว") }
-                    else { failed += 1; report("แจ้งปัญหา AI ให้เว็บไซต์แล้ว", error: true) }
+                    if inferenceOK { processed += 1; report("ส่งผล AI กลับเว็บไซต์แล้ว") }
+                    else {
+                        failed += 1
+                        let reason = body["status"] as? Int
+                        let detail = reason.map { "HTTP \($0)" } ?? ({
+                            switch body["reason"] as? String {
+                            case "timeout": return "AI ตอบกลับเกินเวลา"
+                            case "network": return "เครือข่าย Local AI ขาดการเชื่อมต่อ"
+                            case "size": return "ผลตอบกลับมีขนาดเกินกำหนด"
+                            default: return "รูปแบบผลตอบกลับ AI ไม่ถูกต้อง"
+                            }
+                        }())
+                        report("แจ้งปัญหา AI · \(detail)", error: true)
+                    }
                 } else { report("งานหมดอายุหรือถูกยกเลิก") }
-                online = true; return
+                online = true; workerIssue = ""; return
             } catch {
-                online = false
+                online = false; workerIssue = issue(error)
                 if attempt < 2 { try? await Task.sleep(nanoseconds: 2_000_000_000) }
             }
         }

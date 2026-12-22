@@ -2,13 +2,14 @@ import Foundation
 import Security
 
 enum GatewayError: LocalizedError {
-    case invalidURL, invalidResponse, tooLarge, status(Int), credentials, invalidCode, missingKey
+    case invalidURL, invalidResponse, tooLarge, status(Int), gatewayAuth, credentials, invalidCode, missingKey
     var errorDescription: String? {
         switch self {
         case .invalidURL: return "ตรวจสอบ URL (เว็บไซต์ Production ต้องใช้ HTTPS)"
         case .invalidResponse: return "รูปแบบข้อมูลตอบกลับไม่ถูกต้อง"
         case .tooLarge: return "ผลตอบกลับมีขนาดเกินกำหนด"
         case .status(let code): return "HTTP \(code)"
+        case .gatewayAuth: return "เว็บไซต์ปฏิเสธสิทธิ์ Gateway (HTTP 403)"
         case .credentials: return "จัดเก็บข้อมูลรับรองใน Keychain ไม่สำเร็จ"
         case .missingKey: return "กรอก API Key ของ DGX Spark ก่อนทดสอบ"
         case .invalidCode: return "กรอกรหัสเชื่อมต่อจากเว็บไซต์ 24 ตัวอักษร"
@@ -52,7 +53,7 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 
 struct GatewayClient {
     static let protocolVersion = 1
-    static let version = "0.8.1"
+    static let version = "0.8.2"
     private let session: URLSession
     init() {
         let configuration = URLSessionConfiguration.ephemeral
@@ -100,7 +101,13 @@ struct GatewayClient {
         var headers: [String: String] = [:]
         if let token { headers["X-SDD-Gateway-Token"] = token }
         let (status, data) = try await request(url, method: "POST", body: body, headers: headers, timeout: 30, maxBytes: 30_000_000)
-        guard status == 200 else { throw GatewayError.status(status) }
+        if status != 200 {
+            // A proxy, WAF or rate limiter may respond with 403. Only the plugin's
+            // explicit authentication code identifies a rejected Gateway credential.
+            if status == 403, let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               payload["code"] as? String == "gateway_auth" { throw GatewayError.gatewayAuth }
+            throw GatewayError.status(status)
+        }
         guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw GatewayError.invalidResponse }
         return value
     }

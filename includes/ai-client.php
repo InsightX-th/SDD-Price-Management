@@ -4,7 +4,7 @@ namespace SDD;
 
 /** Server-only OpenAI compatible transport. Never return raw upstream errors or credentials. */
 final class AIClient {
-    const DEFAULTS=['enabled'=>false,'url'=>'','ocr'=>false,'model'=>'prod/Qwen4-35B-FP8','temperature'=>0.1,'timeout'=>120,'transport'=>'direct'];
+    const DEFAULTS=['enabled'=>false,'url'=>'','ocr'=>false,'model'=>'prod/Qwen4-35B-FP8','temperature'=>0.1,'timeout'=>120,'transport'=>'direct','force_ocr_pdf'=>false];
     public static function settings():array {
         $s=array_intersect_key((array)get_option('sdd_ai_config',[]),self::DEFAULTS)+self::DEFAULTS;
         return $s+['has_key'=>self::key()!=='','external'=>defined('SDD_AI_KEY')];
@@ -22,7 +22,7 @@ final class AIClient {
         $p=wp_parse_url($url);
         if ($url!=='' && (!filter_var($url,FILTER_VALIDATE_URL)||!in_array($p['scheme']??'',['https','http'],true)
             ||empty($p['host'])||array_intersect(['user','pass','query','fragment'],array_keys($p)))) throw new \RuntimeException('ตรวจสอบ Base URL อีกครั้ง');
-        $s=['enabled'=>!empty($in['enabled']),'url'=>$url,'ocr'=>!empty($in['ocr']),'model'=>sanitize_text_field($in['model']??''),
+        $s=['enabled'=>!empty($in['enabled']),'url'=>$url,'ocr'=>!empty($in['ocr']),'force_ocr_pdf'=>!empty($in['force_ocr_pdf']),'model'=>sanitize_text_field($in['model']??''),
             'temperature'=>max(0,min(2,(float)($in['temperature']??0.1))),'timeout'=>max(10,min(180,(int)($in['timeout']??120))),'transport'=>$transport];
         $key=trim((string)($in['key']??''));
         $changed=$url!==self::settings()['url'];

@@ -74,7 +74,7 @@ final class AIPrices {
             min($box)<0||$box[2]<=0||$box[3]<=0||$box[0]+$box[2]>1||$box[1]+$box[3]>1) $box=null;
         if (isset($src['ocr'])) {
             $box=null;
-            $warning.=' OCR · เทียบรุ่นและตัวเลขกับภาพจริงก่อนยืนยัน';
+            $warning.=($src['text_source']??'')==='pdf_text'?' ข้อความ PDF · เทียบรุ่นและตัวเลขกับภาพจริงก่อนยืนยัน':' OCR · เทียบรุ่นและตัวเลขกับภาพจริงก่อนยืนยัน';
             if ($price!=='' && !str_contains(str_replace(',','',$src['ocr']),$price)) $warning.=' · ไม่พบตัวเลขราคานี้ในข้อความ OCR';
         }
         $regular=(float)self::price($text('regular'));$discount=$text('discount');
@@ -82,7 +82,7 @@ final class AIPrices {
         $skip=in_array($kind,['gift','conditional','bundle'],true);
         if (!$skip&&$kind!=='fixed') $warning.=' ตรวจเงื่อนไขและช่องทางขาย';
         return compact('page','sku','model','brand','ai','price','product','kind','line','col','box','warning','method')+
-            ['start'=>self::date($text('start'),false),'end'=>self::date($text('end'),true),'state'=>$skip?'skip':'draft',
+            ['origin'=>($src['structured_method']??'')==='retail_pdf'?'pdf_table':'ai','start'=>self::date($text('start'),false),'end'=>self::date($text('end'),true),'state'=>$skip?'skip':'draft',
              'error'=>$skip?'ของแถม โปรแบบมีเงื่อนไข หรือราคาชุด':($product?'':(count($ids)>1?'พบหลายรุ่น':'กรุณาเลือกสินค้า'))];
     }
     private static function revisions(int $id,array $base):array {
@@ -139,7 +139,8 @@ final class AIPrices {
     private static function write(array $job,array $r,bool $undo):array|\WP_Error {
         global $wpdb;
         $id=$r['product']['id'];$mode=$job['mode'];$op=$undo?$r['undo']:$r['op'];
-        $reason=($undo?'ย้อนกลับ ':'').'AI #'.$job['id'].' หน้า '.($r['page']+1).' · AI '.mb_substr($r['ai'],0,30).' · อนุมัติ '.$r['price'];
+        $origin=($r['origin']??'ai')==='pdf_table'?'PDF Table':'AI';
+        $reason=($undo?'ย้อนกลับ ':'').$origin.' #'.$job['id'].' หน้า '.($r['page']+1).' · อ่านได้ '.mb_substr($r['ai'],0,30).' · อนุมัติ '.$r['price'];
         if ($mode==='temporary') {
             if ($undo) {
                 $state=$wpdb->get_var($wpdb->prepare('SELECT status FROM '.Schema::table('temporary_sales').' WHERE id=%s',$r['op']));
