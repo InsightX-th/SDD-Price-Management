@@ -58,6 +58,100 @@ final class AIDocuments {
         }
         fclose($fp);
     }
+    /**
+     * Strict selectable-PDF retail table. A page with an ambiguous price header,
+     * an unrecognized product row or an inconsistent effective date goes through AI.
+     * The price-list effective date is informational; regular price writes still
+     * require the existing manual review and confirmation.
+     */
+    public static function retailPdfRows(string $text,string $mode):?array {
+        if ($mode!=='regular') return null;
+        $lines=explode("\n",str_replace("\r\n","\n",$text));
+        $head=array_slice($lines,0,14,true);
+        $date=null;$columns=null;$retail=false;
+        foreach ($head as $i=>$raw) {
+            $line=trim($raw);
+            if (preg_match('/^RATES VALID FROM (\d{2}-[A-Z]+-\d{4})\s{2,}RATE INCL\. VAT$/iD',$line,$matches)) {
+                $date=\DateTimeImmutable::createFromFormat('!d-F-Y',$matches[1]);
+                if (!$date||strtoupper($date->format('d-F-Y'))!==strtoupper($matches[1])) return null;
+            }
+            if (strcasecmp($line,'RETAIL')===0) $retail=true;
+            if (preg_match('/^SKU\s{2,}PRODUCT NAME\s{2,}UOM$/iD',$line)) $columns=$i;
+        }
+        if (!$date||$columns===null||!$retail) return null;
+        // Strict layout: the date under the single Retail column must match the effective-date heading.
+        $short=strtoupper($date->format('d M Y'));
+        if (strtoupper(trim($lines[$columns+1]??''))!==$short) return null;
+        $rows=[];$seen=[];$footer=false;$pageFooter=false;
+        $skuPattern='/^(?:[0-9]{4,}|[A-Z0-9]{3,}-[A-Z0-9]{3,})$/D';
+        foreach (array_slice($lines,$columns+2,null,true) as $i=>$raw) {
+            $line=trim($raw);
+            if ($line==='') continue;
+            if (strcasecmp($line,'Valid as of '.$date->format('d-M-Y'))===0) {$footer=true;continue;}
+            if (preg_match('/^Page [1-9]\d* of [1-9]\d*$/iD',$line)) {$pageFooter=true;continue;}
+            // A row following the document footer is unexpected.
+            if ($footer||$pageFooter) return null;
+            $cells=preg_split('/\s{2,}/u',$line);
+            if (count($cells)===1) {
+                // Category headings are permitted, not product rows lacking a price or other cell.
+                $first=explode(' ',$line,2)[0];
+                if (!preg_match('/^[A-Z0-9][A-Z0-9 &\/+().,\-]+$/D',$line)
+                    ||preg_match($skuPattern,$first)||preg_match('/(?:^|\s)[\d,]{3,}$/D',$line)
+                    ||preg_match('/\b(?:PROMO(?:TION)?|FREE|GIFT|DISCOUNT|SPECIAL|CLEARANCE|OFFER|DEALER|NET|CONDITIONS?|BUNDLE)\b/i',$line)) return null;
+                continue;
+            }
+            if (count($cells)!==4) return null;
+            [$sku,$model,$uom,$price]=$cells;
+            if (!preg_match($skuPattern,$sku)||isset($seen[$sku])||$model===''
+                ||!preg_match('/^(?:EA|PR|SET|KIT|PK|PAIR|[1-9]\d*-PACK)$/D',$uom)
+                ||!preg_match('/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.0{1,2})?$/D',$price)) return null;
+            $price=ltrim(str_replace(',','',explode('.',$price)[0]),'0');
+            if ($price===''||strlen($price)>12) return null;
+            $seen[$sku]=true;
+            $warning='ราคา Retail รวม VAT · มีผล '.$date->format('d/m/Y').' · หน่วย '.$uom.' · ตรวจวันที่และหน่วยขายก่อนยืนยัน';
+            $rows[]=['sku'=>$sku,'model'=>$model,'price'=>$price,'regular'=>$price,'kind'=>'fixed','row'=>$i+1,'warning'=>$warning];
+        }
+        return $rows&&$footer&&$pageFooter?$rows:null;
+    }
+    /**
+     * Dense text pages use bounded, disjoint extraction ranges. Original line
+     * numbers remain stable for review; nearby and document context are read-only.
+     */
+    public static function ocrSegments(string $text):array {
+        $lines=explode("\n",str_replace("\r\n","\n",$text));
+        $numbered=[];
+        foreach ($lines as $index=>$line) if (trim($line)!=='') $numbered[$index+1]=trim($line);
+        if (count($numbered)<=14&&strlen($text)<=2400) return [];
+        $groups=[];$group=[];$bytes=0;
+        foreach ($numbered as $line=>$value) {
+            if ($group&&(count($group)>=10||$bytes+strlen($value)>1600)) {
+                $groups[]=$group;$group=[];$bytes=0;
+            }
+            $group[$line]=$value;$bytes+=strlen($value);
+        }
+        if ($group) $groups[]=$group;
+        if (count($groups)<2) return [];
+        $segments=[];$format=static function(array $rows):string {
+            $out=[];
+            foreach ($rows as $line=>$value) $out[]=$line.' | '.$value;
+            return implode("\n",$out);
+        };
+        $keys=array_keys($numbered);
+        $reference=array_slice($numbered,0,4,true)+array_slice($numbered,-4,null,true);
+        foreach ($groups as $target) {
+            $start=array_key_first($target);$end=array_key_last($target);
+            $first=array_search($start,$keys,true);$last=array_search($end,$keys,true);
+            $context=$reference;
+            if ($first>0) $context[$keys[$first-1]]=$numbered[$keys[$first-1]];
+            if (isset($keys[$last+1])) $context[$keys[$last+1]]=$numbered[$keys[$last+1]];
+            $context=array_diff_key($context,$target);ksort($context);
+            // Bound repeated context without truncating any target line.
+            $context=array_map(static fn($line)=>mb_strcut($line,0,240,'UTF-8'),$context);
+            $input="Read ONLY the TARGET lines {$start}-{$end}. Preserve original line numbers for row. Reference lines are context for titles, dates, headers, terms and adjacent line continuation only; do not extract items solely from reference lines.\nREFERENCE (context only):\n".$format($context)."\nTARGET (extract items only here):\n".$format($target);
+            $segments[]=['start'=>$start,'end'=>$end,'input'=>$input];
+        }
+        return $segments;
+    }
     public static function pages(string $file,string $name):\Generator {
         $ext=strtolower(pathinfo($name,PATHINFO_EXTENSION));
         if (in_array($ext,['jpg','jpeg','png','webp'],true)) {

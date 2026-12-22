@@ -19,6 +19,8 @@ class Handler(BaseHTTPRequestHandler):
         self.response(404, {})
 
     def do_POST(self):
+        if self.path.endswith("/transient403"):
+            return self.response(403, {"error": "temporary edge denial"})
         if self.headers.get("Authorization") != "Bearer fixture-key":
             return self.response(401, {})
         if self.path != "/v1/chat/completions":

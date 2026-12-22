@@ -64,6 +64,9 @@ struct Dashboard: View {
                         }
                         if let active = model.activeJob {
                             HStack { ProgressView().controlSize(.small); Text(active).font(.subheadline).lineLimit(2); Spacer() }
+                            HStack { Text(model.activePhase).font(.caption); Spacer()
+                                if let started = model.startedAt { Text(started, style: .timer).monospacedDigit().font(.caption) }
+                            }.foregroundStyle(.secondary)
                             if let progress = model.pageProgress { ProgressView(value: progress).accessibilityLabel("ความคืบหน้าเอกสาร") }
                         }
                         HStack {
@@ -72,6 +75,9 @@ struct Dashboard: View {
                         }
                         HStack {
                             Button(model.paused ? "รับงานต่อ" : "พักการรับงาน", action: model.togglePause)
+                            if !model.online || !model.workerIssue.isEmpty {
+                                Button("ลองเชื่อมต่ออีกครั้ง", action: model.reconnect).disabled(model.activeJob != nil || model.busy || model.claiming)
+                            }
                             Spacer()
                             Button("เปิดเว็บไซต์") {
                                 if let url = try? GatewayClient.validURL(model.site, production: true) {
@@ -178,7 +184,7 @@ struct MenuPanel: View {
             Divider()
             StatusDot(label: "Production", online: model.online)
             StatusDot(label: "Local AI", online: model.aiOnline)
-            if let job = model.activeJob { HStack { ProgressView().controlSize(.small); Text(job).font(.caption) } }
+            if let job = model.activeJob { HStack { ProgressView().controlSize(.small); Text(job).font(.caption) }; Text(model.activePhase).font(.caption).foregroundStyle(.secondary) }
             Divider()
             Button("เปิดหน้าจัดการ") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
                 .buttonStyle(.borderedProminent)

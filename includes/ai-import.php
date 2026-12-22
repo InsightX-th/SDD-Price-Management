@@ -81,7 +81,7 @@ final class AIImport {
         if (empty($in['repeat']) && $wpdb->get_var($wpdb->prepare("SELECT job FROM ".self::table()." WHERE actor=%d AND slot=%s AND expires>%d LIMIT 1",get_current_user_id(),'hash-'.$hash,time()))) throw new \RuntimeException('พบไฟล์ชุดเดิมในงานร่าง เลือกเปิดงานเดิมหรือยืนยันอัปโหลดซ้ำ');
         $job=['id'=>wp_generate_uuid4(),'actor'=>get_current_user_id(),'mode'=>$mode,'expires'=>time()+7*DAY_IN_SECONDS,
             'name'=>sanitize_file_name($in['name']??''),'state'=>'upload','done'=>0,'revision'=>0,'pages'=>[],'rows'=>[],'files'=>[],'size'=>0,
-            'ocr'=>$settings['ocr'],'transport'=>$settings['transport'],'destination'=>self::destination(),'hash'=>$hash];
+            'ocr'=>$settings['ocr'],'pdf_text'=>!$settings['force_ocr_pdf'],'transport'=>$settings['transport'],'destination'=>self::destination(),'hash'=>$hash];
         self::save($job);
         return $job;
     }
@@ -106,6 +106,19 @@ final class AIImport {
                 $text=trim((string)($form['ocr']??''));
                 if (strlen($text)>60000||!mb_check_encoding($text,'UTF-8')) throw new \RuntimeException('ข้อความ OCR เกิน 60 KB หรือรูปแบบไม่ถูกต้อง');
                 $page['ocr']=$text;
+                $source=($form['ocr_source']??'')==='pdf_text'?'pdf_text':'ocr';
+                $page['text_source']=$source;
+                $job['pages'][$n]['text_source']=$source;
+                $table=$source==='pdf_text'?AIDocuments::retailPdfRows($text,$job['mode']):null;
+                if ($table!==null) {
+                    $job['pages'][$n]['method']='pdf_retail';
+                } elseif (($job['transport']??'direct')==='gateway') {
+                    $segments=AIDocuments::ocrSegments($text);
+                    if ($segments) {
+                        $job['pages'][$n]['chunk_total']=count($segments);
+                        $job['pages'][$n]['chunk_done']=0;
+                    }
+                }
             }
             self::store($job,'page-'.$n,$page);
         }
@@ -116,13 +129,18 @@ final class AIImport {
         try {
             self::locked('worker',static function()use($id){
                 $job=self::read($id,'draft',true);
-                if ($job['state']!=='running'||($job['transport']??'direct')==='gateway') return;
-                wp_set_current_user($job['actor']);
+                if ($job['state']!=='running') return;
                 $i=$job['done']; $page=$job['pages'][$i]; $message='';
+                $structured=($page['method']??'')==='pdf_retail';
+                if (!$structured&&($job['transport']??'direct')==='gateway') return;
+                wp_set_current_user($job['actor']);
                 try {
-                    if (!TemporarySales::canImport()||$job['destination']!==self::destination()) throw new \RuntimeException('สิทธิ์หรือปลายทางเปลี่ยน กรุณาสร้างงานใหม่');
+                    if (!TemporarySales::canImport()||(!$structured&&$job['destination']!==self::destination())) throw new \RuntimeException('สิทธิ์หรือปลายทางเปลี่ยน กรุณาสร้างงานใหม่');
                     [$src,$input,$image]=self::source($job);
-                    $items=($src['ocr']??null)===''?[]:AIClient::extract($input,$image,$job['mode']);
+                    if ($structured) {
+                        $items=self::retailItems($job,$src);
+                        $src['structured_method']='retail_pdf';
+                    } else $items=($src['ocr']??null)===''?[]:AIClient::extract($input,$image,$job['mode']);
                     $rows=self::rows($job,$src,$items);
                     $page['state']=$items?'ok':'empty';
                     $page['count']=count($rows);
@@ -158,13 +176,74 @@ final class AIImport {
         foreach ($items as $item) $rows[]=AIPrices::row($item,$src,$job['done']);
         return $rows;
     }
+    /** Remove identical records repeated from reference lines, while retaining uncertain rows for manual review. */
+    private static function mergeSegmentRows(array $items,bool $final=true):array {
+        $identity=static function(array $item,int $line):string {
+            $keys=['sku','model','brand','price','regular','discount','kind','start','end'];
+            $values=[$line];
+            foreach ($keys as $key) {
+                $value=trim((string)($item[$key]??''));
+                $values[]=in_array($key,['price','regular'],true)?str_replace(',','',$value):$value;
+            }
+            return hash('sha256',wp_json_encode($values));
+        };
+        $known=[];
+        foreach ($items as $item) {
+            $line=(int)($item['row']??0);
+            if ($line>0) $known[$identity($item,$line)]=true;
+        }
+        $seen=[];$merged=[];
+        foreach ($items as $item) {
+            $line=(int)($item['row']??0);$reference=(int)($item['_sdd_reference_row']??0);
+            if ($reference>0&&isset($known[$identity($item,$reference)])) continue;
+            if ($line>0) {
+                $key=$identity($item,$line);
+                if (isset($seen[$key])) continue;
+                $seen[$key]=true;
+            }
+            if ($final) unset($item['_sdd_reference_row']);
+            $merged[]=$item;
+        }
+        return $merged;
+    }
+    private static function retailItems(array $job,array $src):array {
+        $items=($src['text_source']??'')==='pdf_text'?AIDocuments::retailPdfRows((string)($src['ocr']??''),$job['mode']):null;
+        if ($items===null) throw new \RuntimeException('รูปแบบตารางเปลี่ยน กรุณาอัปโหลดใหม่ด้วย OCR');
+        return $items;
+    }
+    /** Process consecutive verified table pages in a bounded request, then yield to the existing worker. */
+    private static function consumeRetailPages(array &$job):void {
+        $deadline=microtime(true)+4;
+        while ($job['state']==='running'&&($job['pages'][$job['done']]['method']??'')==='pdf_retail'
+            &&($job['pages'][$job['done']]['state']??'')==='pending') {
+            $index=$job['done'];$page=$job['pages'][$index];
+            try {
+                if (!TemporarySales::canImport()) throw new \RuntimeException('ไม่มีสิทธิ์อ่านรายการราคา');
+                [$src]=self::source($job);
+                $items=self::retailItems($job,$src);$src['structured_method']='retail_pdf';
+                $rows=self::rows($job,$src,$items);
+                $page['state']='ok';$page['count']=count($rows);
+                unset($page['error']);
+                $job['rows']=array_merge($job['rows'],$rows);
+            } catch (\Throwable $e) {
+                $page['state']='error';
+                $page['error']=$e instanceof \RuntimeException?$e->getMessage():'อ่านตารางไม่สำเร็จ';
+            }
+            $job['pages'][$index]=$page;$job['done']++;
+            while (isset($job['pages'][$job['done']])&&$job['pages'][$job['done']]['state']!=='pending') $job['done']++;
+            if ($job['done']>=count($job['pages'])) $job['state']='review';
+            if (microtime(true)>=$deadline) break;
+        }
+    }
     private static function dispatch(array $job):void {
-        if (($job['transport']??'direct')==='gateway') AIGateway::queue($job);
+        if (($job['pages'][$job['done']]['method']??'')==='pdf_retail') self::enqueue($job['id']);
+        elseif (($job['transport']??'direct')==='gateway') AIGateway::queue($job);
         else self::enqueue($job['id']);
     }
     private static function persist(array &$job):void {
         global $wpdb;
-        if (($job['transport']??'direct')!=='gateway'||$job['state']!=='running') {
+        if ($job['state']==='running') self::consumeRetailPages($job);
+        if (($job['transport']??'direct')!=='gateway'||$job['state']!=='running'||($job['pages'][$job['done']]['method']??'')==='pdf_retail') {
             self::save($job);
             if ($job['state']==='running') self::dispatch($job);
             return;
@@ -199,7 +278,17 @@ final class AIImport {
                 wp_set_current_user($job['actor']);
                 if (!TemporarySales::canImport()) return null;
                 [$src,$input,$image]=self::source($job);
-                return AIClient::extractionRequest($input,$image,$job['mode'])+['display'=>['name'=>$job['pages'][$job['done']]['name'],'page'=>$job['done']+1,'total'=>count($job['pages'])]];
+                $page=$job['pages'][$job['done']];
+                $display=['name'=>$page['name'],'page'=>$job['done']+1,'total'=>count($job['pages'])];
+                $segments=isset($src['ocr'])?AIDocuments::ocrSegments($src['ocr']):[];
+                if ($segments) {
+                    $index=(int)($page['chunk_done']??0);$segment=$segments[$index]??null;
+                    if (!$segment) throw new \RuntimeException('ช่วงข้อมูล OCR ไม่ถูกต้อง');
+                    $display+=['chunk'=>$index+1,'chunks'=>count($segments),'line_from'=>$segment['start'],'line_to'=>$segment['end']];
+                    return AIClient::extractionRequest($segment['input'],null,$job['mode'])+['display'=>$display,
+                        'chunk'=>['index'=>$index,'total'=>count($segments),'start'=>$segment['start'],'end'=>$segment['end']]];
+                }
+                return AIClient::extractionRequest($input,$image,$job['mode'])+['display'=>$display];
             } finally {wp_set_current_user($actor);}
         });
     }
@@ -217,16 +306,57 @@ final class AIImport {
                 unset($page);
                 $job['done']=count($job['pages']);$job['state']='review';self::save($job);return true;
             }
-            $page=$job['pages'][$job['done']];
+            $page=$job['pages'][$job['done']];$partialNext=false;
             try {
                 if ($message!=='') throw new \RuntimeException($message);
                 [$src]=self::source($job);
                 if (($src['ocr']??null)==='') $items=[];
-                $rows=self::rows($job,$src,$items??[]);
-                $page['state']=$rows?'ok':'empty';$page['count']=count($rows);
-                $job['rows']=array_merge($job['rows'],$rows);
+                $meta=json_decode((string)($task['result']??''),true);
+                $chunk=$meta['chunk']??null;
+                if (is_array($chunk)) {
+                    // Chunk metadata records what was actually delivered, including for jobs started by an older release.
+                    $segments=AIDocuments::ocrSegments((string)($src['ocr']??''));
+                    $index=(int)($page['chunk_done']??0);$segment=$segments[$index]??null;
+                    if (!$segment||(int)$chunk['index']!==$index||(int)$chunk['total']!==count($segments)
+                        ||(int)$chunk['start']!==$segment['start']||(int)$chunk['end']!==$segment['end']) throw new \RuntimeException('ช่วงข้อมูล AI เปลี่ยน กรุณาลองอ่านหน้านี้ใหม่');
+                    $previous=$index?self::read($job['id'],'partial-'.$job['done'],true)['items']:[];
+                    $items=$items??[];
+                    foreach ($items as &$item) {
+                        unset($item['_sdd_reference_row']);
+                        if (is_numeric($item['row']??null)&&((int)$item['row']<$segment['start']||(int)$item['row']>$segment['end'])) {
+                            $item['_sdd_reference_row']=(int)$item['row'];
+                            $item['row']=null;
+                            $item['warning']=mb_substr((string)($item['warning']??'').' · AI อ้างบรรทัดนอกช่วงอ่าน กรุณาตรวจรายการซ้ำกับต้นฉบับ',0,200);
+                        }
+                    }
+                    unset($item);
+                    $items=self::mergeSegmentRows(array_merge($previous,$items??[]),false);
+                    if (count($items)+count($job['rows'])>500) throw new \RuntimeException('เกิน 500 รายการ กรุณาแบ่งเอกสาร');
+                    $page['chunk_total']=count($segments);
+                    $partialNext=$index+1<$page['chunk_total'];
+                    if ($partialNext) $page['chunk_done']=$index+1;
+                }
+                if (!$partialNext) {
+                    if (is_array($chunk)) $items=self::mergeSegmentRows($items??[]);
+                    $rows=self::rows($job,$src,$items??[]);
+                    $page['state']=$rows?'ok':'empty';$page['count']=count($rows);
+                    if (is_array($chunk)) $page['chunk_done']=$page['chunk_total'];
+                    $job['rows']=array_merge($job['rows'],$rows);
+                }
             } catch (\Throwable $e) {
+                $partialNext=false;
+                $meta=json_decode((string)($task['result']??''),true);
+                if (isset($meta['chunk']['total'])) {
+                    $page['chunk_total']=(int)$meta['chunk']['total'];
+                    $page['chunk_done']=(int)($page['chunk_done']??0);
+                }
                 $page['state']='error';$message=$e instanceof \RuntimeException?$e->getMessage():'อ่านหน้านี้ไม่สำเร็จ';
+            }
+            if ($partialNext) {
+                self::store($job,'partial-'.$job['done'],['items'=>$items]);
+                $job['pages'][$job['done']]=$page;
+                self::save($job);self::dispatch($job);
+                return true;
             }
             self::advance($job,$page,$message);
             return true;
@@ -234,8 +364,9 @@ final class AIImport {
     }
     private static function decorate(array $job):array {
         if (($job['transport']??'direct')==='gateway'&&$job['state']==='running') {
-            $job['gateway']=array_intersect_key(AIGateway::status(),array_flip(['ready','online','ai_online','paused']));
-            $job['gateway']['destination_changed']=$job['destination']!==self::destination();
+            if (($job['pages'][$job['done']]['method']??'')==='pdf_retail') {
+                $job['gateway']=['stage'=>'structured_table','state'=>'local','server_time'=>time()];
+            } else $job['gateway']=AIGateway::progress($job);
         }
         return $job;
     }
@@ -309,7 +440,12 @@ final class AIImport {
                     self::upload($job,$r->get_file_params()['file']??[],$r->get_body_params());
                 } else {
                     if (($in['revision']??null)!==$job['revision']) throw new \RuntimeException('มีการเปลี่ยนแปลง กรุณาเปิดงานล่าสุด');
-                    if ($action==='resume'&&$job['state']==='running') {self::dispatch($job);return self::decorate($job);}
+                    if ($action==='resume'&&$job['state']==='running') {
+                        if (($job['pages'][$job['done']]['method']??'')==='pdf_retail') self::persist($job);
+                        elseif (($job['transport']??'direct')==='gateway') AIGateway::resume($job);
+                        else self::dispatch($job);
+                        return self::decorate($job);
+                    }
                     if ($action==='cancel'&&$job['state']!=='review') {
                         $job['state']='cancelled';
                         self::save($job);
@@ -340,7 +476,7 @@ final class AIImport {
                             $undo=$action==='rollback';
                             AIPrices::apply($job,$i,$undo,static function()use(&$job){self::save($job);});
                             $row=$job['rows'][$i];
-                            self::store($job,'audit-'.$i.'-'.$job['revision'],['product'=>$row['product'],'mode'=>$job['mode'],'actor'=>$job['actor'],'time'=>time(),'page'=>$row['page'],'ai'=>$row['ai'],'price'=>$row['price'],'kind'=>$row['kind'],'originalKind'=>$row['originalKind']??null,'before'=>$row['base']??null,'operation'=>$row['op']??null,'undo'=>$row['undo']??null,'state'=>$row['state']]);
+                            self::store($job,'audit-'.$i.'-'.$job['revision'],['product'=>$row['product'],'mode'=>$job['mode'],'actor'=>$job['actor'],'time'=>time(),'page'=>$row['page'],'ai'=>$row['ai'],'origin'=>$row['origin']??'ai','price'=>$row['price'],'kind'=>$row['kind'],'originalKind'=>$row['originalKind']??null,'before'=>$row['base']??null,'operation'=>$row['op']??null,'undo'=>$row['undo']??null,'state'=>$row['state']]);
                         } else throw new \RuntimeException('คำสั่งไม่ถูกต้อง');
                     } else throw new \RuntimeException('สถานะงานเปลี่ยนแล้ว');
                 }

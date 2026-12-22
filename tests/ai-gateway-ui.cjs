@@ -4,16 +4,16 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 const source = fs.readFileSync(path.join(__dirname, "../assets/ai.js"), "utf8")
-  .replace("  window.SDDAI = function", "  globalThis.components={Settings,Upload};\n  window.SDDAI = function");
-function render(component, values) {
+  .replace("  window.SDDAI = function", "  globalThis.components={Settings,Upload,GatewayProgress,pdfTextRows};\n  window.SDDAI = function");
+function render(component, values, props={}) {
   let index = 0;
   const h = (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) });
   const context = vm.createContext({ window: {}, wp: { element: {
     createElement: h, useState: (v) => [index < values.length ? values[index++] : v, () => {}],
     useEffect: () => {}, useRef: (v) => ({ current: v }), Fragment: "fragment"
-  }}, Date, Intl, URL, URLSearchParams });
+  }}, Date, Intl, URL, URLSearchParams, TextEncoder });
   vm.runInContext(source, context);
-  return context.components[component]({api: async () => {}, run: () => {}, busy: false, cfg: {}});
+  return component === "pdfTextRows" ? context.components[component](props.items) : context.components[component]({api: async () => {}, run: () => {}, busy: false, cfg: {}, ...props});
 }
 const nodes = tree => !tree || typeof tree !== "object" ? [] : [tree, ...tree.children.flatMap(nodes)];
 const text = tree => !tree ? "" : typeof tree === "object" ? tree.children.map(text).join(" ") : String(tree);
@@ -38,4 +38,51 @@ test("Direct mode preserves API Key field and existing OCR tests", () => {
   const tree = render("Settings", [{ ...settings, transport: "direct", has_key: true }, null, null, false, false, "", {}, false, false]);
   assert.equal(nodes(tree).filter(node => node.type === "input" && node.props.type === "password").length, 1);
   assert.match(text(tree), /Document Extraction · OCR \+ AI/);
+});
+
+test("progress shows actual current file, page, elapsed and individual states", () => {
+  const job={name:"Vendor.pdf",done:1,pages:[{name:"Vendor.pdf",number:1,state:"ok",count:2},
+    {name:"Vendor.pdf",number:2,state:"pending"},{name:"Vendor.pdf",number:3,state:"pending"}],
+    rows:[{},{}],gateway:{stage:"analyzing",attempt:1,max_attempts:4,claimed_at:100,server_time:168,timeout:120,last_seen:160}};
+  const tree=render("GatewayProgress",[],{job});
+  assert.match(text(tree),/DGX Spark กำลังวิเคราะห์/);
+  assert.match(text(tree),/หน้า 2 · ลำดับ 2 จาก 3/);
+  assert.match(text(tree),/1 นาที 8 วินาที/);
+  assert.equal(nodes(tree).filter(n=>n.type==="li").length,3);
+});
+test("retry countdown and actual error are distinct from processing", () => {
+  const tree=render("GatewayProgress",[],{job:{name:"Price.pdf",done:0,pages:[{name:"Price.pdf",number:1,state:"pending"}],
+    rows:[],gateway:{stage:"retry_wait",attempt:2,max_attempts:4,queued_at:100,server_time:160,retry_at:190,last_error:"AI ตอบกลับเกินเวลา"}}});
+  assert.match(text(tree),/รอลองประมวลผลใหม่/);
+  assert.match(text(tree),/2 \/ 4/);
+  assert.match(text(tree),/30 วินาที/);
+  assert.match(text(tree),/AI ตอบกลับเกินเวลา/);
+});
+
+test("selectable PDF price tables preserve positional row order", () => {
+  const items=[];
+  for (let row=0; row<8; row++) {
+    items.push({str:"4,242.00",transform:[1,0,0,12,260,500-row*20],height:12});
+    items.push({str:"Speaker Model XYZ "+row,transform:[1,0,0,12,40,500-row*20],height:12});
+  }
+  const result=render("pdfTextRows",[],{items});
+  assert.equal(result.split("\n")[0],"Speaker Model XYZ 0  4,242.00");
+  assert.equal(result.split("\n").length,8);
+});
+test("sparse text layer falls back to OCR",()=>{
+  assert.equal(render("pdfTextRows",[],{items:[{str:"Vendor price list 2027",transform:[1,0,0,12,40,500],height:12}]}),"");
+});
+test("chunk status displays current sub-range before any full page finishes",()=>{
+  const tree=render("GatewayProgress",[],{job:{name:"Dense.pdf",done:0,pages:[{name:"Dense.pdf",number:1,state:"pending",chunk_total:3,chunk_done:1}],
+    rows:[],gateway:{stage:"analyzing",attempt:1,max_attempts:4,claimed_at:100,server_time:120,chunk_total:3,chunk_done:1,chunk_from:11,chunk_to:20}}});
+  assert.match(text(tree),/ช่วงข้อมูล 2 \/ 3/);
+  assert.match(text(tree),/11–20/);
+});
+
+test("verified PDF table processing displays a local table stage rather than missing Gateway",()=>{
+  const tree=render("GatewayProgress",[],{job:{name:"Retail.pdf",done:0,pages:[{name:"Retail.pdf",number:1,state:"pending",method:"pdf_retail",text_source:"pdf_text"}],
+    rows:[],gateway:{stage:"structured_table",state:"local",server_time:120}}});
+  assert.match(text(tree),/อ่านตาราง PDF โดยตรง/);
+  assert.match(text(tree),/Text Layer/);
+  assert.doesNotMatch(text(tree),/รอ Gateway รับงาน/);
 });

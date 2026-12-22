@@ -312,13 +312,18 @@
             checked: !!s.ocr,
             onChange: (e) => set("ocr")(e.target.checked),
           }),
-          " อ่านภาพและ PDF ด้วย OCR ไทย / อังกฤษในเบราว์เซอร์",
+          " อ่านข้อความ PDF และ OCR ไทย / อังกฤษในเบราว์เซอร์",
         ),
         note(
           s.ocr
-            ? "ส่งเฉพาะข้อความ OCR ให้โมเดล ไม่ต้องใช้ Vision กรุณาตรวจตัวเลขกับภาพต้นฉบับ"
+            ? "อ่าน Text Layer ของ PDF ก่อน · ใช้ OCR เมื่อจำเป็น · ส่งเฉพาะข้อความให้ AI และเทียบกับภาพต้นฉบับ"
             : "ส่งภาพให้โมเดลโดยตรง ต้องรองรับ Vision",
         ),
+        s.ocr && h("label", null, h("input", {
+          type: "checkbox", checked: !!s.force_ocr_pdf,
+          onChange: (e) => set("force_ocr_pdf")(e.target.checked),
+        }), " บังคับใช้ OCR PDF ทุกหน้าเมื่อชั้นข้อความไม่ครบ"),
+
         box(
           "bar",
           field("Temperature", s.temperature, set("temperature"), {
@@ -393,9 +398,30 @@
       ),
     );
   }
-  async function* pages(file, cfg) {
+  // Read text at its actual PDF coordinates to preserve row order in selectable tables.
+  // Keep the rendered page for visual review and fall back to OCR for image-only PDFs.
+  function pdfTextRows(items) {
+    const tokens = items.filter((v) => typeof v.str === "string" && v.str.trim() &&
+      Array.isArray(v.transform) && Number.isFinite(v.transform[4]) && Number.isFinite(v.transform[5]))
+      .map((v) => ({ text: v.str.trim(), x: v.transform[4], y: v.transform[5], height: Math.abs(v.height || v.transform[3] || 8) }))
+      .sort((a, b) => b.y - a.y || a.x - b.x);
+    const rows = [];
+    for (const token of tokens) {
+      const previous = rows[rows.length - 1];
+      if (previous && Math.abs(previous.y - token.y) <= Math.max(1.5, Math.min(3, token.height * 0.25))) {
+        previous.tokens.push(token);
+      } else rows.push({ y: token.y, tokens: [token] });
+    }
+    const lines = rows.map((row) => row.tokens.sort((a,b) => a.x - b.x).map((v) => v.text).join("  "));
+    const numericRows = lines.filter((line) => /(?:^|\s|฿)(?:\d{1,3}(?:,\d{3})+|\d{3,})(?:\.\d{2})?(?:\s|$)/.test(line)).length;
+    const text = lines.join("\n");
+    // Selectable text with only a title/date cannot represent a scanned price table.
+    if (lines.length < 6 || numericRows < 3 || text.length < 100 || /[\uFFFD\uE000-\uF8FF]/.test(text) || new TextEncoder().encode(text).length > 60000) return "";
+    return text;
+  }
+  async function* pages(file, cfg, preferText = false) {
     if (!/\.pdf$/i.test(file.name)) {
-      yield file;
+      yield { file, text: "" };
       return;
     }
     const pdf = await import(cfg.aiAssets + "pdf.min.js");
@@ -408,8 +434,12 @@
     try {
       if (doc.numPages > 50) throw Error("PDF เกิน 50 หน้า กรุณาแบ่งไฟล์");
       for (let i = 1; i <= doc.numPages; i++) {
-        const page = await doc.getPage(i),
-          v = page.getViewport({ scale: 1 }),
+        const page = await doc.getPage(i);
+        let text = "";
+        if (preferText) {
+          try { text = pdfTextRows((await page.getTextContent()).items); } catch (_) { /* OCR fallback */ }
+        }
+        const v = page.getViewport({ scale: 1 }),
           viewport = page.getViewport({
             scale: 2200 / Math.max(v.width, v.height),
           });
@@ -422,7 +452,7 @@
           canvas.toBlob(res, "image/jpeg", 0.96),
         );
         if (!blob) throw Error("แปลง PDF ไม่สำเร็จ");
-        yield new File([blob], "page.jpg", { type: "image/jpeg" });
+        yield { file: new File([blob], "page.jpg", { type: "image/jpeg" }), text };
         page.cleanup();
       }
     } finally {
@@ -511,7 +541,8 @@
         for (const [index, file] of files.entries()) {
           let page = 0;
           P("กำลังเตรียม " + file.name);
-          for await (const part of pages(file, cfg)) {
+          for await (const prepared of pages(file, cfg, !!job.ocr && job.pdf_text !== false)) {
+            const part = prepared.file;
             P("กำลังอัปโหลด " + file.name + " · หน้า " + ++page);
             const form = new FormData();
             form.append("file", part);
@@ -520,14 +551,20 @@
             form.append("page", page);
             if (job.ocr && !/\.(xlsx|csv)$/i.test(part.name)) {
               P(
-                "กำลังอ่าน OCR " +
+                (prepared.text ? "กำลังเตรียมข้อความ PDF " : "กำลังอ่าน OCR ") +
                   file.name +
                   " · หน้า " +
                   page +
                   " กรุณาเปิดหน้านี้ไว้",
               );
-              worker ??= await ocrWorker(cfg);
-              form.append("ocr", await readImage(worker, part));
+              if (prepared.text) {
+                form.append("ocr", prepared.text);
+                form.append("ocr_source", "pdf_text");
+              } else {
+                worker ??= await ocrWorker(cfg);
+                form.append("ocr", await readImage(worker, part));
+                form.append("ocr_source", "ocr");
+              }
             }
             job = await api("ai/imports/" + job.id + "/upload", form);
           }
@@ -549,7 +586,7 @@
         h("h2", null, "เลือกเอกสารราคา"),
         ocr &&
           note(
-            "โหมด OCR ในเครื่อง · เปิดหน้านี้ไว้จนกว่าจะอ่านและอัปโหลดครบทุกหน้า",
+            "อ่านข้อความ PDF หรือ OCR ในเครื่อง · เปิดหน้านี้ไว้จนกว่าจะอัปโหลดครบทุกหน้า",
           ),
         enabled === false &&
           note("ยังไม่ได้เปิด AI กรุณาตั้งค่าการเชื่อมต่อก่อนวิเคราะห์"),
@@ -597,6 +634,7 @@
         ),
         h("label", null, "ประเภทการปรับราคา", options(mode, M, modes)),
         note("ใช้ราคาจากช่องทาง Website / End User เท่านั้น"),
+        mode === "regular" && ocr && note("ตาราง PDF ที่ระบุ SKU และ Retail ชัดเจนจะอ่านจากข้อความโดยตรงก่อนใช้ AI"),
         h(
           "label",
           null,
@@ -1194,7 +1232,7 @@
                 null,
                 [
                   "สินค้า",
-                  "AI อ่านได้",
+                  "ราคาที่อ่านได้",
                   "ก่อนปรับ",
                   "ราคาที่อนุมัติ",
                   "รายละเอียด",
@@ -1259,6 +1297,9 @@
         edit ? "กำลังแก้ไข…" : "บันทึกร่างแล้ว",
         btn("กลับหน้างาน", home, false, busy || !!edit),
       ),
+      rows.some((row) => row.origin === "pdf_table") &&
+        note("อ่านจากตาราง PDF โดยตรง " + rows.filter((row) => row.origin === "pdf_table").length + " รายการ" +
+          (rows.some((row) => row.origin !== "pdf_table") ? " · รายการอื่นอ่านผ่าน AI" : " · ไม่เรียก AI")),
       job.pages.some((p) => p.state !== "ok") &&
         note("บางหน้าอ่านไม่ได้หรือไม่มีรายการ ตรวจสอบในเมนูหน้าเอกสาร"),
       box(
@@ -1341,7 +1382,7 @@
                   ),
                   box(
                     "value",
-                    "AI อ่านได้",
+                    d.origin === "pdf_table" ? "ราคาจากตาราง PDF" : "AI อ่านได้",
                     h(
                       "strong",
                       null,
@@ -1525,6 +1566,95 @@
       ),
     );
   }
+  function gatewayDuration(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return "—";
+    const value = Math.floor(seconds);
+    return value < 60 ? value + " วินาที" : Math.floor(value / 60) + " นาที " + (value % 60) + " วินาที";
+  }
+  function GatewayProgress({ job }) {
+    const g = job.gateway || {};
+    const pages = job.pages || [];
+    const current = pages[job.done];
+    const done = pages.filter((page) => page.state !== "pending").length;
+    const success = pages.filter((page) => page.state === "ok").length;
+    const empty = pages.filter((page) => page.state === "empty").length;
+    const failed = pages.filter((page) => page.state === "error").length;
+    const stage = g.stage || (g.destination_changed ? "destination_changed" : !g.online ? "offline" :
+      g.paused ? "paused" : !g.ai_online ? "ai_offline" : "queued");
+    const labels = {
+      destination_changed: ["การตั้งค่า Gateway เปลี่ยน", "ยกเลิกงานและเริ่มใหม่ด้วยการตั้งค่าล่าสุด"],
+      unpaired: ["รอตั้งค่า Gateway", "เปิด Gateway และตรวจการจับคู่กับเว็บไซต์"],
+      offline: ["Gateway ขาดการเชื่อมต่อ", "งานจะรอไว้จนกว่า Gateway จะออนไลน์อีกครั้ง"],
+      missing: ["ยังไม่พบหน้านี้ในคิว", "กดลองคิวอีกครั้งเพื่อส่งหน้านี้เข้าคิว"],
+      paused: ["Gateway พักการรับงาน", "เปิดโปรแกรม Gateway แล้วกดรับงานต่อ"],
+      ai_offline: ["รอ Local AI", "ตรวจสถานะ DGX Spark และ API Key ใน Gateway"],
+      structured_table: ["อ่านตาราง PDF โดยตรง", "ตรวจจับคอลัมน์ SKU และ Retail ชัดเจน กำลังจับคู่กับสินค้าบนเว็บ"],
+      queued: ["รอ Gateway รับงาน", "Gateway จะดึงงานไปประมวลผลเมื่อพร้อม"],
+      waiting_turn: ["รอคิวก่อนหน้า", "มี " + (g.ahead || 0) + " งานก่อนหน้ากำลังรอหรือประมวลผล"],
+      claim_error: ["Gateway รับคิวไม่สำเร็จ", "ระบบจะลองเชื่อมต่อและรับงานใหม่อัตโนมัติ"],
+      claimed: ["Gateway จองงานแล้ว", "กำลังรอยืนยันการรับงานและเริ่มอ่านเอกสาร"],
+      analyzing: ["DGX Spark กำลังวิเคราะห์", "กำลังรอผล AI ของหน้าปัจจุบัน"],
+      reporting: ["กำลังส่งผลกลับเว็บไซต์", "ปลั๊กอินจะตรวจและบันทึกผลของหน้านี้"],
+      retry_wait: ["รอลองประมวลผลใหม่", "งานหน้านี้ยังอยู่ในคิว"],
+      lease_expired: ["กำลังคืนงานที่ขาดการติดต่อ", "Gateway จะนำหน้านี้กลับเข้าคิวเมื่อติดต่อได้"],
+      stale: ["สถานะคิวต้องตรวจสอบ", "กดลองคิวอีกครั้งเพื่อกู้คิวของงานเดิม"]
+    };
+    const [title, hint] = labels[stage] || labels.queued;
+    const active = ["structured_table", "claimed", "analyzing", "reporting"].includes(stage);
+    const warn = ["destination_changed","offline","unpaired","ai_offline","claim_error","retry_wait","lease_expired","missing","stale"].includes(stage);
+    const elapsed = active && (g.claimed_at || g.phase_at) ? g.server_time - (g.claimed_at || g.phase_at) : !active && g.queued_at ? g.server_time - g.queued_at : null;
+    const issue = g.worker_issue === "auth" ? "เว็บไซต์ปฏิเสธสิทธิ์ Gateway" :
+      typeof g.worker_issue === "string" && /^http_\d{3}$/.test(g.worker_issue) ? "เว็บไซต์ตอบ HTTP " + g.worker_issue.slice(5) :
+      ({network:"เครือข่าย Gateway ขาดการเชื่อมต่อ", timeout:"เว็บไซต์ตอบกลับเกินเวลา", invalid:"ผลตอบกลับเว็บไซต์ไม่ถูกต้อง"})[g.worker_issue];
+    return h("section", { className: "ai-job-progress", "aria-label": "ความคืบหน้าการอ่านเอกสาร" },
+      h("div", { className: "ai-progress-stage " + (warn ? "ai-progress-warn" : active ? "ai-progress-active" : "") },
+        h("div", { className: "ai-progress-status", role: "status" },
+          h("span", { className: "ai-progress-dot", "aria-hidden": true }),
+          h("strong", null, title),
+          h("span", { className: "ai-progress-counter" }, done + " / " + pages.length + " หน้า")
+        ),
+        note(hint),
+        current && h("div", { className: "ai-current-page" },
+          h("small", null, active ? "หน้าที่กำลังประมวลผล" : "หน้าที่รอประมวลผล"),
+          h("strong", null, current.name || job.name),
+          h("span", null, "หน้า " + (current.number || job.done + 1) + " · ลำดับ " + (job.done + 1) + " จาก " + pages.length),
+          current.text_source && h("small", null, current.text_source === "pdf_text" ? "ข้อมูลจาก Text Layer ของ PDF" : "ข้อมูลจาก OCR"),
+          g.chunk_total > 1 && h("div", { className: "ai-current-chunk" },
+            h("strong", null, "ช่วงข้อมูล " + Math.min(g.chunk_done + 1, g.chunk_total) + " / " + g.chunk_total),
+            h("progress", { max: g.chunk_total, value: g.chunk_done || 0, "aria-label": "ความคืบหน้าช่วงข้อมูลในหน้า" }),
+            g.chunk_from > 0 && active && h("small", null, "บรรทัดต้นฉบับ " + g.chunk_from + "–" + g.chunk_to))
+        ),
+        h("dl", { className: "ai-progress-details" },
+          h("div", null, h("dt", null, active ? (g.claimed_at ? "เวลาประมวลผล" : "เวลาสถานะนี้") : "เวลาที่รอ"), h("dd", null, elapsed === null ? "—" : gatewayDuration(elapsed))),
+          stage !== "structured_table" && h("div", null, h("dt", null, "ความพยายาม"), h("dd", null, (g.attempt || 0) + " / " + (g.max_attempts || 4))),
+          g.retry_at > g.server_time && h("div", null, h("dt", null, "ลองใหม่ใน"), h("dd", null, gatewayDuration(g.retry_at - g.server_time))),
+          active && g.timeout && h("div", null, h("dt", null, "เวลารอผล AI"), h("dd", null, gatewayDuration(g.timeout))),
+          g.last_seen && g.server_time && h("div", null, h("dt", null, "Gateway ติดต่อล่าสุด"), h("dd", null, gatewayDuration(Math.max(0, g.server_time - g.last_seen)) + " ที่แล้ว"))
+        ),
+        (g.last_error || issue) && h("p", { className: "ai-error", role: "status" }, g.last_error && active ? "ครั้งก่อน · " + g.last_error : g.last_error || issue)
+      ),
+      h("div", { className: "ai-progress-counts" },
+        h("span", null, "อ่านสำเร็จ ", h("strong", null, success)),
+        h("span", null, "ไม่มีรายการ ", h("strong", null, empty)),
+        h("span", null, "ต้องตรวจสอบ ", h("strong", null, failed)),
+        h("span", null, "พบสินค้า ", h("strong", null, (job.rows || []).length))
+      ),
+      h("progress", { max: pages.length || 1, value: done, "aria-label": "จำนวนหน้าที่ประมวลผลแล้ว" }),
+      h("h3", null, "สถานะทุกหน้า"),
+      h("ol", { className: "ai-page-progress-list" }, pages.map((page, i) => {
+        const selected = i === job.done && page.state === "pending";
+        const label = page.state === "ok" ? "สำเร็จ" : page.state === "empty" ? "ไม่มีรายการ" :
+          page.state === "error" ? "อ่านไม่สำเร็จ" : selected ? title : "รอ";
+        return h("li", { key: i, className: "ai-page-progress-row" + (selected ? " ai-page-progress-current" : "") },
+          h("span", { className: "ai-page-index" }, i + 1),
+          h("div", { className: "ai-page-progress-name" }, h("strong", null, page.name || job.name),
+            h("small", null, "หน้า " + (page.number || i + 1) + (page.state === "ok" ? " · " + (page.count || 0) + " รายการ" + (page.method === "pdf_retail" ? " · อ่านตารางโดยตรง" : "") : page.chunk_total > 1 ? " · " + (page.chunk_done || 0) + "/" + page.chunk_total + " ช่วง" : "")),
+            page.error && h("small", { className: "ai-page-error" }, page.error)),
+          h("span", { className: "ai-page-status ai-page-status-" + (selected ? "current" : page.state) }, label));
+      })),
+      note("ปิดหน้านี้ได้หลังอัปโหลดครบ แล้วกลับมาเปิดงานของฉันเพื่อตรวจผล")
+    );
+  }
   window.SDDAI = function ({ api, cfg }) {
     const [step, setStep] = state(2),
       [busy, B] = state(false),
@@ -1621,26 +1751,16 @@
               : box(
                   "card",
                   h("h2", null, job.name),
-                  job.gateway && h("div", { className: "ai-gateway-panel", role: "status" },
-                    h("strong", null, job.gateway.destination_changed ? "การตั้งค่า Gateway เปลี่ยน" :
-                      !job.gateway.online ? "รอ AI Gateway เชื่อมต่อ" :
-                      job.gateway.paused ? "Gateway พักการทำงาน" :
-                      !job.gateway.ai_online ? "Gateway กำลังตรวจการเชื่อมต่อ Local AI" :
-                      "ส่งเอกสารไปประมวลผลผ่าน Gateway"),
-                    note(job.gateway.destination_changed ? "ยกเลิกงานและเริ่มใหม่ด้วยการตั้งค่าล่าสุด" :
-                      "ปิดหน้านี้แล้วกลับมาเปิดงานของฉันได้หลังอัปโหลดครบ")),
-                  stages[job.state] +
-                    " · " +
-                    job.done +
-                    " / " +
-                    job.pages.length,
-                  h("progress", { max: job.pages.length, value: job.done }),
+                  job.gateway ? h(GatewayProgress, { job }) : h(wp.element.Fragment, null,
+                    stages[job.state] + " · " + job.done + " / " + job.pages.length,
+                    h("progress", { max: job.pages.length, value: job.done })
+                  ),
                   box(
                     "bar",
                     btn("กลับไปหน้างาน", props.home),
                     job.state === "running" &&
                       btn(
-                        "เรียกคิวอีกครั้ง",
+                        job.gateway ? (["queued","waiting_turn","retry_wait","missing","stale","claim_error"].includes(job.gateway.stage) ? "ลองคิวอีกครั้ง" : "ตรวจคิวอีกครั้ง") : "เรียกคิวอีกครั้ง",
                         () =>
                           run(async () =>
                             J(
