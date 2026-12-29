@@ -17,6 +17,7 @@ final class AIImport {
         add_action('sdd_ai_cleanup',[self::class,'cleanup']);
         add_action('admin_init',static function(){
             if (current_user_can('manage_options')) self::install();
+            elseif (PriceAccess::manage()) PriceUpdates::install();
         });
     }
     public static function install():void {
@@ -32,6 +33,7 @@ final class AIImport {
             update_option('sdd_ai_schema','1',false);
         }
         AIGateway::install();
+        PriceUpdates::install();
         if (!wp_next_scheduled('sdd_ai_cleanup')) wp_schedule_event(time()+300,'hourly','sdd_ai_cleanup');
     }
     public static function cleanup():void {
@@ -51,8 +53,13 @@ final class AIImport {
         if (!$worker) $sql.=$wpdb->prepare(' AND actor=%d',get_current_user_id());
         $data=json_decode((string)$wpdb->get_var($sql),true);
         if (!is_array($data)) throw new \RuntimeException('ไม่พบงานหรือหมดอายุแล้ว');
+        if (!$worker&&$slot==='draft') foreach($data['rows']??[] as $row) {
+            if (!empty($row['product']['id'])&&!PriceAccess::product((int)$row['product']['id'])) throw new \RuntimeException('ขอบเขตสิทธิ์สินค้าเปลี่ยน กรุณาตรวจสอบงาน');
+        }
         return $data;
     }
+    /** PriceUpdates authorizes the approved revision and source owner before invoking this. */
+    public static function approvedSource(string $draft,int $page):array { return self::read($draft,'page-'.$page,true); }
     private static function save(array &$job):void {
         $job['revision']++;
         self::store($job,'draft',$job);
@@ -73,17 +80,39 @@ final class AIImport {
     private static function start(array $in):array {
         global $wpdb;
         $settings=AIClient::settings();
-        if (!$settings['enabled']||($settings['transport']==='gateway'?!AIGateway::ready():!$settings['has_key'])) throw new \RuntimeException('เปิดใช้งาน AI และตั้งค่าการเชื่อมต่อก่อน');
         $mode=$in['mode']??'';
-        if (!in_array($mode,['regular','temporary','permanent'],true)) throw new \RuntimeException('เลือกประเภทการปรับราคา');
+        if (!in_array($mode,['regular','temporary','permanent'],true)||($mode==='temporary'&&!PriceAccess::manage())) throw new \RuntimeException('เลือกประเภทการปรับราคา');
+        $templateOnly=($in['template_only']??false)===true&&$mode!=='temporary';
+        if (!$templateOnly&&(!$settings['enabled']||($settings['transport']==='gateway'?!AIGateway::ready():!$settings['has_key']))) throw new \RuntimeException('เปิดใช้งาน AI และตั้งค่าการเชื่อมต่อก่อน หรือใช้ไฟล์ตัวอย่าง SKU / new_price');
         $hash=$in['hash']??'';
         if (!preg_match('/^[a-f0-9]{64}$/D',$hash)) throw new \RuntimeException('รหัสเอกสารไม่ถูกต้อง');
+        $quota='sdd_ai_import_quota_'.get_current_user_id().'_'.gmdate('YmdH');
+        $used=(int)get_transient($quota);
+        if ($used>=30) throw new \RuntimeException('เกินจำนวนงานนำเข้าต่อชั่วโมง กรุณารอรอบถัดไป');
         if (empty($in['repeat']) && $wpdb->get_var($wpdb->prepare("SELECT job FROM ".self::table()." WHERE actor=%d AND slot=%s AND expires>%d LIMIT 1",get_current_user_id(),'hash-'.$hash,time()))) throw new \RuntimeException('พบไฟล์ชุดเดิมในงานร่าง เลือกเปิดงานเดิมหรือยืนยันอัปโหลดซ้ำ');
         $job=['id'=>wp_generate_uuid4(),'actor'=>get_current_user_id(),'mode'=>$mode,'expires'=>time()+7*DAY_IN_SECONDS,
             'name'=>sanitize_file_name($in['name']??''),'state'=>'upload','done'=>0,'revision'=>0,'pages'=>[],'rows'=>[],'files'=>[],'size'=>0,
-            'ocr'=>$settings['ocr'],'pdf_text'=>!$settings['force_ocr_pdf'],'transport'=>$settings['transport'],'destination'=>self::destination(),'hash'=>$hash];
+            'ocr'=>!$templateOnly&&$settings['ocr'],'pdf_text'=>!$settings['force_ocr_pdf'],'transport'=>$settings['transport'],'destination'=>self::destination(),'hash'=>$hash,'template_only'=>$templateOnly,'workflow_version'=>2];
+        if ($mode!=='temporary'&&isset($in['price_settings'])) {
+            if (!is_array($in['price_settings'])) throw new \RuntimeException('ข้อมูลตั้งค่าการปรับราคาไม่ถูกต้อง');
+            $preferences=self::priceSettings($in['price_settings']);
+            if (is_wp_error($preferences)) throw new \RuntimeException($preferences->get_error_message());
+            if ($preferences['execution']==='scheduled') {
+                $effective=PriceUpdates::effectiveAt($preferences['date'].'T'.$preferences['time'],time());
+                if (is_wp_error($effective)) throw new \RuntimeException($effective->get_error_message());
+            }
+            $job['price_settings']=$preferences;
+        }
         self::save($job);
+        set_transient($quota,$used+1,HOUR_IN_SECONDS);
         return $job;
+    }
+    private static function priceSettings(array $input):array|\WP_Error {
+        $execution=$input['execution']??'';$date=$input['date']??'';$time=$input['time']??'00:00';
+        $name=Policy::changeReason($input['group_name']??'');$note=Policy::changeReason($input['business_note']??'');
+        if (!in_array($execution,['immediate','scheduled'],true)||!is_string($date)||($date!==''&&!preg_match('/^\d{4}-\d{2}-\d{2}$/D',$date))||
+            !is_string($time)||!preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d$/D',$time)||is_wp_error($name)||mb_strlen($name)>120||is_wp_error($note)) return API::error('invalid_price_settings','ข้อมูลตั้งค่าการปรับราคาไม่ถูกต้อง',422);
+        return ['execution'=>$execution,'date'=>$date,'time'=>$time,'group_name'=>$name,'business_note'=>$note];
     }
     private static function destination():string {
         $s=AIClient::settings();
@@ -95,6 +124,7 @@ final class AIImport {
         $index=(int)($form['fileIndex']??0);
         $name=sanitize_file_name($form['original']??$file['name']);
         $job['files'][$index]=$name;
+        $job['source_hashes'][]=hash_file('sha256',$path);
         $job['size']+=filesize($path);
         if (count($job['files'])>10||$job['size']>50*MB_IN_BYTES) throw new \RuntimeException('เกิน 10 ไฟล์หรือ 50 MB');
         $count=0;
@@ -102,6 +132,12 @@ final class AIImport {
             $n=count($job['pages']);
             if ($n>=50) throw new \RuntimeException('เกิน 50 หน้า กรุณาแบ่งงาน');
             $job['pages'][]=['name'=>$name,'index'=>$index,'number'=>(int)($form['page']??1)+$count++,'state'=>'pending'];
+            if (AIDocuments::templateRows($page,$job['mode'])!==null) {
+                $job['pages'][$n]['method']='price_template';
+            } elseif (!empty($job['template_only'])) {
+                if (!isset($page['cells'])) throw new \RuntimeException('กรุณาเลือกไฟล์ CSV หรือ Excel สำหรับการกำหนดคอลัมน์');
+                $job['pages'][$n]['method']='manual_mapping';
+            }
             if (!empty($job['ocr']) && isset($page['image'])) {
                 $text=trim((string)($form['ocr']??''));
                 if (strlen($text)>60000||!mb_check_encoding($text,'UTF-8')) throw new \RuntimeException('ข้อความ OCR เกิน 60 KB หรือรูปแบบไม่ถูกต้อง');
@@ -131,15 +167,22 @@ final class AIImport {
                 $job=self::read($id,'draft',true);
                 if ($job['state']!=='running') return;
                 $i=$job['done']; $page=$job['pages'][$i]; $message='';
-                $structured=($page['method']??'')==='pdf_retail';
+                $structured=self::structured($page);
                 if (!$structured&&($job['transport']??'direct')==='gateway') return;
                 wp_set_current_user($job['actor']);
                 try {
-                    if (!TemporarySales::canImport()||(!$structured&&$job['destination']!==self::destination())) throw new \RuntimeException('สิทธิ์หรือปลายทางเปลี่ยน กรุณาสร้างงานใหม่');
+                    if (!PriceAccess::prepare()||($job['mode']==='temporary'&&!PriceAccess::manage())||(!$structured&&$job['destination']!==self::destination())) throw new \RuntimeException('สิทธิ์หรือปลายทางเปลี่ยน กรุณาสร้างงานใหม่');
+                    $started=self::locked($id,static function()use($job,$id,$i,$structured){
+                        global $wpdb;
+                        $current=self::read($id);
+                        if ($current['revision']!==$job['revision']||$current['state']!=='running') return false;
+                        self::store($job,'progress',['revision'=>$job['revision'],'page'=>$i,'stage'=>$structured?'structured_table':'direct_analyzing','phase_at'=>time(),'connection'=>(string)$wpdb->get_var('SELECT CONNECTION_ID()')]);
+                        return true;
+                    });
+                    if (!$started) return;
                     [$src,$input,$image]=self::source($job);
                     if ($structured) {
-                        $items=self::retailItems($job,$src);
-                        $src['structured_method']='retail_pdf';
+                        $items=self::structuredItems($job,$src,$page);
                     } else $items=($src['ocr']??null)===''?[]:AIClient::extract($input,$image,$job['mode']);
                     $rows=self::rows($job,$src,$items);
                     $page['state']=$items?'ok':'empty';
@@ -211,16 +254,30 @@ final class AIImport {
         if ($items===null) throw new \RuntimeException('รูปแบบตารางเปลี่ยน กรุณาอัปโหลดใหม่ด้วย OCR');
         return $items;
     }
+    private static function structured(array $page):bool {
+        return in_array($page['method']??'',['pdf_retail','price_template','manual_mapping'],true);
+    }
+    private static function structuredItems(array $job,array &$src,array $page):array {
+        if ($page['method']==='manual_mapping') throw new \RuntimeException('เลือกคอลัมน์ SKU และราคาใหม่จากตารางด้านล่าง');
+        if ($page['method']==='price_template') {
+            $items=AIDocuments::templateRows($src,$job['mode']);
+            if ($items===null) throw new \RuntimeException('ไม่พบหัวตาราง SKU และ new_price');
+            $src['structured_method']='price_template';
+            return $items;
+        }
+        $src['structured_method']='retail_pdf';
+        return self::retailItems($job,$src);
+    }
     /** Process consecutive verified table pages in a bounded request, then yield to the existing worker. */
     private static function consumeRetailPages(array &$job):void {
         $deadline=microtime(true)+4;
-        while ($job['state']==='running'&&($job['pages'][$job['done']]['method']??'')==='pdf_retail'
+        while ($job['state']==='running'&&self::structured($job['pages'][$job['done']]??[])
             &&($job['pages'][$job['done']]['state']??'')==='pending') {
             $index=$job['done'];$page=$job['pages'][$index];
             try {
-                if (!TemporarySales::canImport()) throw new \RuntimeException('ไม่มีสิทธิ์อ่านรายการราคา');
+                if (!PriceAccess::prepare()||($job['mode']==='temporary'&&!PriceAccess::manage())) throw new \RuntimeException('ไม่มีสิทธิ์อ่านรายการราคา');
                 [$src]=self::source($job);
-                $items=self::retailItems($job,$src);$src['structured_method']='retail_pdf';
+                $items=self::structuredItems($job,$src,$page);
                 $rows=self::rows($job,$src,$items);
                 $page['state']='ok';$page['count']=count($rows);
                 unset($page['error']);
@@ -236,14 +293,14 @@ final class AIImport {
         }
     }
     private static function dispatch(array $job):void {
-        if (($job['pages'][$job['done']]['method']??'')==='pdf_retail') self::enqueue($job['id']);
+        if (self::structured($job['pages'][$job['done']]??[])) self::enqueue($job['id']);
         elseif (($job['transport']??'direct')==='gateway') AIGateway::queue($job);
         else self::enqueue($job['id']);
     }
     private static function persist(array &$job):void {
         global $wpdb;
         if ($job['state']==='running') self::consumeRetailPages($job);
-        if (($job['transport']??'direct')!=='gateway'||$job['state']!=='running'||($job['pages'][$job['done']]['method']??'')==='pdf_retail') {
+        if (($job['transport']??'direct')!=='gateway'||$job['state']!=='running'||self::structured($job['pages'][$job['done']]??[])) {
             self::save($job);
             if ($job['state']==='running') self::dispatch($job);
             return;
@@ -276,7 +333,7 @@ final class AIImport {
             $actor=get_current_user_id();
             try {
                 wp_set_current_user($job['actor']);
-                if (!TemporarySales::canImport()) return null;
+                if (!PriceAccess::prepare()||($job['mode']==='temporary'&&!PriceAccess::manage())) return null;
                 [$src,$input,$image]=self::source($job);
                 $page=$job['pages'][$job['done']];
                 $display=['name'=>$page['name'],'page'=>$job['done']+1,'total'=>count($job['pages'])];
@@ -299,7 +356,7 @@ final class AIImport {
         $actor=get_current_user_id();
         try {
             wp_set_current_user($job['actor']);
-            if (!TemporarySales::canImport()||$job['destination']!==self::destination()||!AIClient::settings()['enabled']) {
+            if (!PriceAccess::prepare()||($job['mode']==='temporary'&&!PriceAccess::manage())||$job['destination']!==self::destination()||!AIClient::settings()['enabled']) {
                 foreach ($job['pages'] as &$page) if ($page['state']==='pending') {
                     $page['state']='error';$page['error']='สิทธิ์หรือการตั้งค่า AI เปลี่ยน กรุณาสร้างงานใหม่';
                 }
@@ -364,9 +421,19 @@ final class AIImport {
     }
     private static function decorate(array $job):array {
         if (($job['transport']??'direct')==='gateway'&&$job['state']==='running') {
-            if (($job['pages'][$job['done']]['method']??'')==='pdf_retail') {
+            if (self::structured($job['pages'][$job['done']]??[])) {
                 $job['gateway']=['stage'=>'structured_table','state'=>'local','server_time'=>time()];
             } else $job['gateway']=AIGateway::progress($job);
+        } elseif ($job['state']==='running') {
+            global $wpdb;
+            $job['progress']=['stage'=>'direct_queued','server_time'=>time()];
+            try {
+                $progress=self::read($job['id'],'progress');
+                $worker=(string)$wpdb->get_var($wpdb->prepare('SELECT IS_USED_LOCK(%s)','sdd-ai-'.md5(DB_NAME.$wpdb->prefix.'worker')));
+                if ($worker!==''&&$worker===$progress['connection']&&$progress['revision']===$job['revision']&&$progress['page']===$job['done']) {
+                    $job['progress']=['stage'=>$progress['stage'],'phase_at'=>$progress['phase_at'],'server_time'=>time()];
+                }
+            } catch (\RuntimeException) {}
         }
         return $job;
     }
@@ -381,6 +448,10 @@ final class AIImport {
             try {
                 self::locked($id,static function()use($wpdb,$id){
                     $job=self::read($id);
+                    if (!empty($job['price_job'])) {
+                        $linked=PriceUpdates::detail($job['price_job']);
+                        if (is_wp_error($linked)||in_array($linked['state'],['pending_approval','scheduled','processing','sync_pending'],true)) throw new \RuntimeException('งานนี้อยู่ระหว่างอนุมัติหรือดำเนินการ กรุณาเก็บเอกสารไว้ก่อน');
+                    }
                     foreach ($job['rows'] as $row) {
                         if (in_array($row['state'],['writing','undoing'],true)) {
                             throw new \RuntimeException('ตรวจผลบันทึกหรือย้อนกลับให้เสร็จก่อนลบงาน');
@@ -405,12 +476,12 @@ final class AIImport {
         $base='ai/imports/(?P<job>[a-f0-9-]{36})';
         foreach(['ai/settings'=>['GET','POST'],'ai/test'=>['POST'],'ai/imports'=>['GET','POST'],'ai/imports/delete'=>['POST'],'ai/find'=>['GET'],
             $base=>['GET'],$base.'/pages/(?P<page>\d+)'=>['GET'],$base.'/rows/(?P<row>\d+)'=>['POST'],
-            $base.'/(?P<action>upload|run|retry|cancel|confirm|rollback|resume|dates)'=>['POST']] as $route=>$methods) {
+            $base.'/(?P<action>upload|run|retry|cancel|confirm|rollback|resume|dates|price-preview|price-submit|price-revise|price-settings|manual-map|recommend|bulk-review|bulk-exclude)'=>['POST']] as $route=>$methods) {
             register_rest_route('sdd/v1','/'.$route,['methods'=>$methods,
                 'permission_callback'=>static function($r)use($route){
                     $admin=in_array($route,['ai/settings','ai/test'],true);
-                    $p=API::permission($r,$admin?'manage_options':'sdd_bulk_edit');
-                    return is_wp_error($p)?$p:($admin||TemporarySales::canImport());
+                    $p=API::permission($r,$admin?'manage_options':'read');
+                    return is_wp_error($p)?$p:($admin||PriceAccess::prepare());
                 },'callback'=>[self::class,'handle']]);
         }
     }
@@ -421,7 +492,7 @@ final class AIImport {
             $params=$r->get_url_params();
             if ($path==='/sdd/v1/ai/settings') return $post?self::locked('worker',fn()=>AIGateway::saveSettings($in)):AIClient::settings();
             if ($path==='/sdd/v1/ai/test'&&AIClient::settings()['transport']==='gateway') return API::error('gateway_test','ใช้การทดสอบผ่าน Gateway',409);
-            if ($path==='/sdd/v1/ai/test') return self::locked('worker',fn()=>AIClient::test($in['test']??'',(string)($in['text']??'')));
+            if ($path==='/sdd/v1/ai/test') return self::locked('worker',fn()=>AIClient::test($in['test']??'',(string)($in['text']??''),$in['model']??null));
             if ($path==='/sdd/v1/ai/find') return AIPrices::search((string)$r->get_param('q'),(int)$r->get_param('page'));
             if ($path==='/sdd/v1/ai/imports/delete') return self::deleteJobs(is_array($in['ids']??null)?$in['ids']:[]);
             if ($path==='/sdd/v1/ai/imports') {
@@ -431,17 +502,57 @@ final class AIImport {
             }
             $id=$params['job'];
             if (!$post) {
+                // Source access follows the current draft's product scope as well as its owner.
+                if (isset($params['page'])) self::read($id);
                 $data=self::read($id,isset($params['page'])?'page-'.(int)$params['page']:'draft');
                 return isset($params['page'])?$data:self::decorate($data);
             }
             return self::locked($id,static function()use($r,$id,$params,$in){
                 $job=self::read($id);$action=$params['action']??'row';
+                if (($job['mode']==='temporary'||in_array($action,['confirm','rollback'],true))&&!PriceAccess::manage()) {PriceUpdates::audit('','staff_mutation_denied',['action'=>$action]);return API::error('forbidden','ไม่มีสิทธิ์ดำเนินการปรับราคา',403);}
                 if ($action==='upload') {
                     self::upload($job,$r->get_file_params()['file']??[],$r->get_body_params());
                 } else {
+                    if ($action==='price-submit'&&is_int($in['revision']??null)) {
+                        $previous=PriceUpdates::replay($id,$in['revision'],$in['hash']??null);
+                        if ($previous!==null) return $previous;
+                    }
                     if (($in['revision']??null)!==$job['revision']) throw new \RuntimeException('มีการเปลี่ยนแปลง กรุณาเปิดงานล่าสุด');
+                    if ($action==='price-settings'&&$job['state']==='review'&&$job['mode']!=='temporary') {
+                        $preferences=self::priceSettings($in);if (is_wp_error($preferences)) return $preferences;
+                        $job['price_settings']=$preferences;self::save($job);return $job;
+                    }
+                    if ($action==='recommend'&&$job['state']==='review'&&$job['mode']!=='temporary') {
+                        $index=(int)($in['index']??-1);$row=$job['rows'][$index]??null;$product=(int)($row['product']['id']??0);
+                        if (!$row||!PriceAccess::product($product)) return API::error('forbidden','เลือกสินค้าที่เข้าถึงได้ก่อน',403);
+                        $current=TemporarySales::snapshot(Writer::fresh($product));$field=$job['mode']==='regular'?'regular_price':'sale_price';
+                        $facts=['product_id'=>$product,'price_type'=>$job['mode'],'sku'=>$row['product']['sku'],'current_price'=>$current[$field],'proposed_price'=>$row['price'],'source_warning'=>$row['warning'],'review_error'=>$row['error'],'regular_price'=>$current['regular_price'],'permanent_sale'=>$current['sale_price'],'warning_percent'=>PriceUpdates::rules()['warning_percent']];
+                        if (AIClient::settings()['transport']==='gateway') return AIGateway::recommend($job,$index,$facts);
+                        $slot='recommend-'.$job['revision'].'-'.$index.'-'.substr(hash('sha256',self::destination()),0,12);
+                        try {$cached=self::read($id,$slot);} catch (\RuntimeException) {$cached=null;}
+                        if ($cached!==null) return $cached;
+                        $result=['state'=>'completed','result'=>AIClient::recommend($facts)];self::store($job,$slot,$result);return $result;
+                    }
+                    if ($action==='price-revise'&&$job['state']==='submitted') {
+                        $previous=PriceUpdates::detail($job['price_job']);
+                        if (is_wp_error($previous)) return $previous;
+                        if (!in_array($previous['state'],['changes_requested','rejected','cancelled','failed','needs_review','partial_success'],true)) return API::error('price_job_state','ยังไม่สามารถแก้ไขรายการนี้ได้',409);
+                        $applied=array_column(array_filter($previous['items'],static fn($item)=>$item['state']==='applied'),'product_id');
+                        foreach ($job['rows'] as &$row) {
+                            if (in_array($row['product']['id']??0,$applied,true)) $row['state']='skip';
+                            elseif ($row['state']==='reviewed') { $row['state']='draft';unset($row['base'],$row['revisions'],$row['reviewedAt'],$row['reviewer']); }
+                        }
+                        unset($row);$job['state']='review';unset($job['price_job']);self::save($job);return $job;
+                    }
+                    if ($action==='price-preview') return PriceUpdates::protect(static fn()=>PriceUpdates::publicPreview($job,$in));
+                    if ($action==='price-submit') {
+                        $result=PriceUpdates::protect(static fn()=>PriceUpdates::submit($job,$in));
+                        if (is_wp_error($result)) return $result;
+                        $job['state']='submitted';$job['price_job']=$result['id'];self::save($job);
+                        return $result;
+                    }
                     if ($action==='resume'&&$job['state']==='running') {
-                        if (($job['pages'][$job['done']]['method']??'')==='pdf_retail') self::persist($job);
+                        if (self::structured($job['pages'][$job['done']]??[])) self::persist($job);
                         elseif (($job['transport']??'direct')==='gateway') AIGateway::resume($job);
                         else self::dispatch($job);
                         return self::decorate($job);
@@ -457,7 +568,28 @@ final class AIImport {
                         $job['state']='running';
                     } elseif ($job['state']==='review') {
                         $i=(int)($params['row']??$in['index']??-1);
-                        if ($action==='dates' && $job['mode']==='temporary' && isset($job['rows'][$i])) {
+                        if (in_array($action,['bulk-review','bulk-exclude'],true)) {
+                            $indices=$in['indices']??null;
+                            if (($in['confirmed']??null)!==true||!is_array($indices)||!array_is_list($indices)||!$indices||count($indices)>50||count(array_filter($indices,'is_int'))!==count($indices)) throw new \RuntimeException('ยืนยันรายการที่เลือก 1–50 แถวก่อนดำเนินการ');
+                            foreach (array_unique($indices) as $index) {
+                                if (!isset($job['rows'][$index])) throw new \RuntimeException('ไม่พบรายการที่เลือก');
+                                $row=&$job['rows'][$index];
+                                if (!in_array($row['state'],['draft','reviewed'],true)) {unset($row);continue;}
+                                if ($action==='bulk-exclude') {$row['state']='skip';$row['skip_reason']='excluded_by_user';$row['excluded_by']=get_current_user_id();$row['excluded_at']=time();unset($row);continue;}
+                                // Only verified, unambiguous source SKU rows may be reviewed in bulk.
+                                if (($row['method']??'')!=='SKU'||($row['product']['sku']??null)!==$row['sku']) {unset($row);continue;}
+                                $values=['product'=>$row['product']['id'],'price'=>$row['price'],'start'=>$row['start'],'end'=>$row['end'],'remove_sale'=>$row['remove_sale']??false,'review'=>true,'scheduled_review'=>($in['scheduled_review']??false)===true,'linked_sale_enabled'=>array_key_exists('linked_sale',$row),'linked_sale'=>$row['linked_sale']??''];unset($row);
+                                AIPrices::edit($job,$index,$values);
+                            }
+                        } elseif ($action==='manual-map'&&$job['mode']!=='temporary'&&in_array($job['pages'][$i]['state']??'',['error','empty'],true)) {
+                            $src=self::read($id,'page-'.$i);
+                            if (!is_int($in['sku_column']??null)||!is_int($in['price_column']??null)||!is_int($in['name_column']??null)) throw new \RuntimeException('กรุณาเลือกคอลัมน์');
+                            $mapped=AIDocuments::mappedRows($src,$in['sku_column'],$in['price_column'],$in['name_column']);
+                            if (count($mapped)+count($job['rows'])>500) throw new \RuntimeException('เกิน 500 รายการ กรุณาแบ่งเอกสาร');
+                            $src['structured_method']='price_template';
+                            foreach($mapped as $item) $job['rows'][]=AIPrices::row($item,$src,$i);
+                            $job['pages'][$i]['state']=$mapped?'ok':'empty';$job['pages'][$i]['count']=count($mapped);unset($job['pages'][$i]['error']);
+                        } elseif ($action==='dates' && $job['mode']==='temporary' && isset($job['rows'][$i])) {
                             $from=$job['rows'][$i];
                             if (!$from['start']||!$from['end']) throw new \RuntimeException('ต้องเลือกวันเริ่มและวันจบก่อน');
                             foreach ($job['rows'] as &$target) {
@@ -474,6 +606,7 @@ final class AIImport {
                         elseif ($action==='row') AIPrices::edit($job,$i,$in);
                         elseif (in_array($action,['confirm','rollback'],true)&&($in['confirmed']??null)===true) {
                             $undo=$action==='rollback';
+                            if (!$undo&&($job['workflow_version']??1)>=2&&$job['mode']!=='temporary'&&$job['rows'][$i]['state']!=='writing') return API::error('price_preview_required','กรุณาตรวจสรุปการปรับราคาและยืนยันเวอร์ชันที่ได้รับอนุมัติ',409);
                             AIPrices::apply($job,$i,$undo,static function()use(&$job){self::save($job);});
                             $row=$job['rows'][$i];
                             self::store($job,'audit-'.$i.'-'.$job['revision'],['product'=>$row['product'],'mode'=>$job['mode'],'actor'=>$job['actor'],'time'=>time(),'page'=>$row['page'],'ai'=>$row['ai'],'origin'=>$row['origin']??'ai','price'=>$row['price'],'kind'=>$row['kind'],'originalKind'=>$row['originalKind']??null,'before'=>$row['base']??null,'operation'=>$row['op']??null,'undo'=>$row['undo']??null,'state'=>$row['state']]);
@@ -483,7 +616,8 @@ final class AIImport {
                 self::persist($job);
                 return self::decorate($job);
             });
-        } catch (\RuntimeException $e) {return API::error('ai_import',$e->getMessage(),409);}
+        } catch (\mysqli_sql_exception) {return API::error('ai_database','ยังยืนยันผลการดำเนินงานไม่ได้ กรุณาตรวจสถานะล่าสุด',503);}
+        catch (\RuntimeException $e) {return API::error('ai_import',$e->getMessage(),409);}
         catch (\Throwable $e) {return API::error('ai_failed','ไม่สามารถดำเนินการได้ ตรวจรูปแบบข้อมูลและสถานะงาน',400);}
     }
 }

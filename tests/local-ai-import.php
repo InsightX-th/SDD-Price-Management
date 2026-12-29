@@ -6,15 +6,25 @@ wp_set_current_user(1);
 Policy::updateSettings(['write_stop'=>false,'local_ack'=>true]);
 AIImport::install();
 $ok=static function($v,$name){if(!$v)throw new RuntimeException($name);echo "PASS $name\n";};
-$mode='ok';$mock=[];
-add_filter('pre_http_request',static function($response,$args,$url)use(&$mock,&$mode){
+$mode='ok';$mock=[];$observeJob=null;
+add_filter('pre_http_request',static function($response,$args,$url)use(&$mock,&$mode,&$observeJob,$ok){
     if (!str_starts_with($url,'https://fixture.invalid/')) return new WP_Error('blocked','blocked');
+    if ($observeJob!==null) {
+        $status=new WP_REST_Request('GET','/sdd/v1/ai/imports/'.$observeJob);
+        $status->set_url_params(['job'=>$observeJob]);
+        $read=AIImport::handle($status);
+        $ok(!is_wp_error($read)&&($read['progress']['stage']??'')==='direct_analyzing'&&isset($read['pages'][$read['done']]),'direct worker publishes the actual current page while provider is processing');
+    }
     if ($mode==='timeout'||$mode==='offline')return new WP_Error('network',$mode);
     $text=$mode==='bad'?'oops':wp_json_encode(['items'=>$mock]);
     return ['response'=>['code'=>$mode==='401'?401:200],'body'=>wp_json_encode(['choices'=>[['message'=>['content'=>$text]]]])];
 },10,3);
 $s=AIClient::save(['transport'=>'direct','enabled'=>true,'model'=>'fixture','url'=>'https://fixture.invalid/v1','key'=>'fixture-not-a-real-key']);
 $ok($s['has_key']&&!isset($s['key']),'Key masked');
+$start=new WP_REST_Request('POST','/sdd/v1/ai/imports');$start->set_header('Content-Type','application/json');
+$scheduledDate=(new DateTimeImmutable('tomorrow',new DateTimeZone('Asia/Bangkok')))->format('Y-m-d');
+$start->set_body(wp_json_encode(['mode'=>'regular','name'=>'scheduled.csv','hash'=>str_repeat('c',64),'repeat'=>true,'template_only'=>true,'price_settings'=>['execution'=>'scheduled','date'=>$scheduledDate,'time'=>'00:00']]));
+$started=AIImport::handle($start);$ok(!is_wp_error($started)&&$started['price_settings']['date']===$scheduledDate&&$started['price_settings']['execution']==='scheduled','scheduled price preference persists before reading document');
 foreach(['timeout','401','offline','bad'] as $mode) $ok(!AIClient::test('document')['ok'],'AI rejects '.$mode);
 $mode='ok';
 $make=function(){
@@ -83,7 +93,11 @@ $job=['id'=>wp_generate_uuid4(),'revision'=>1,'name'=>'test','state'=>'running',
 $store->invoke(null,$job,'draft',$job);
 $store->invoke(null,$job,'page-0',$img[0]);
 $store->invoke(null,$job,'page-1',$sheet[0]);
+$queued=new WP_REST_Request('GET','/sdd/v1/ai/imports/'.$job['id']);$queued->set_url_params(['job'=>$job['id']]);
+$ok(AIImport::handle($queued)['progress']['stage']==='direct_queued','direct import clearly reports queued before worker claim');
+$observeJob=$job['id'];
 AIImport::work($job['id']);
+$observeJob=null;
 $mock=[['sku'=>'missing','model'=>'','price'=>null,'kind'=>'gift']];
 AIImport::work($job['id']);
 $job=$read->invoke(null,$job['id']);

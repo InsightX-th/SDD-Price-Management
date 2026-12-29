@@ -196,7 +196,14 @@ final class Writer {
             $revision = self::revision($id, $field);
             // The product lock also guards registering a promotion for this product.
             $bundleBaseEdit=$bundle===null && in_array($field,['regular_price','sale_price'],true) && Policy::supportsBundlePromotion($p);
-            $guardResult=$bundle?($bundle['guard'])():true;
+            $guardResult=true;
+            if ($bundle) {
+                // Scheduled-price guards use the product already loaded under the canonical lock.
+                $guardResult=($bundle['kind']??'')==='price_update'?($bundle['guard'])($p):($bundle['guard'])();
+            }
+            if ($guardResult===true&&$field!=='stock_status'&&class_exists(PriceUpdates::class)) {
+                $guardResult=PriceUpdates::writeGuard($id,$op);
+            }
             if ($bundleBaseEdit && TemporarySales::openPlan($id)) {
                 $guardResult=API::error('temporary_plan',TemporarySales::INLINE_PRICE_BLOCK,409);
             }
@@ -213,8 +220,18 @@ final class Writer {
                     $validationProduct = clone $p; [$from,$to] = explode('|',$bundle['target']['sale_dates']);
                     $validationProduct->set_date_on_sale_from($from===''?null:(int)$from); $validationProduct->set_date_on_sale_to($to===''?null:(int)$to);
                 }
+                $pairedError=null;
+                if (($bundle['kind']??'')==='price_update'&&isset($bundle['target']['regular_price'],$bundle['target']['sale_price'])) {
+                    // Validate against the committed combined state, never an intermediate invalid price pair.
+                    if (!Policy::integer($bundle['target']['sale_price'],true)||$bundle['target']['sale_price']==='0'||!Policy::integer($bundle['target']['regular_price'])||$bundle['target']['regular_price']==='0') {
+                        $pairedError=API::error('price_policy','ราคาโปรถาวรที่เชื่อมโยงไม่ถูกต้อง',400);
+                    } else {
+                        $validationProduct=clone $p;
+                        if ($field==='regular_price') $validationProduct->set_sale_price($bundle['target']['sale_price']);else $validationProduct->set_regular_price($bundle['target']['regular_price']);
+                    }
+                }
                 $temporary = in_array($bundle['source']??null,['temporary_start','temporary_restore'],true);
-                $valid = Policy::validate($validationProduct, $field, $input['value'], $acks,$temporary||$bundleBaseEdit);
+                $valid = $pairedError??Policy::validate($validationProduct, $field, $input['value'], $acks,$temporary||$bundleBaseEdit);
                 if (!$bundle && !is_wp_error($valid) && in_array($field,['regular_price','sale_price'],true)
                     && !in_array('large_change',$acks,true)
                     && Policy::priceWarning($values[$field],$input['value'],$field==='sale_price'?$values['regular_price']:'')) {

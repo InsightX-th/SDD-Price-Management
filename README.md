@@ -2,13 +2,20 @@
 
 รุ่นเสถียร **0.8.2** เพิ่มการอ่านตาราง PDF โดยตรง การแบ่งเอกสารเป็นช่วงย่อย พร้อมแสดงความคืบหน้าและกู้คิว Local AI Gateway สำหรับ macOS
 
-- [รายละเอียดรุ่น 0.8.2](docs/releases/0.8.2.md) · [คู่มือติดตั้งและทดสอบ Gateway](docs/ai-gateway-user-guide.md)
+- [รุ่นทดสอบ 0.9.0-rc.1](docs/releases/0.9.0-rc.1.md) · [คู่มือติดตั้งและทดสอบ Gateway](docs/ai-gateway-user-guide.md)
+- [รายละเอียดรุ่น 0.8.2](docs/releases/0.8.2.md)
 - [รายละเอียดรุ่น 0.8.1](docs/releases/0.8.1.md)
 - [รายละเอียดรุ่นทดสอบ 0.8.1-rc.1](docs/releases/0.8.1-rc.1.md)
 - [รายละเอียดรุ่น 0.8.0](docs/releases/0.8.0.md)
 - [คู่มือ AI Price Import](docs/ai-price-import-smoke-test.md)
 - [คู่มือทดสอบ Cloudflare Purge Cache](docs/cloudflare-purge-rc8-smoke-test.md)
 - [บันทึกการเปลี่ยนแปลง](CHANGELOG.md)
+
+### งานพัฒนา AI Price Import และ Scheduled Price Management
+
+[สถาปัตยกรรมและการย้ายข้อมูล](docs/plans/ai-price-import-production.md) · [API contract](docs/ai-price-import-api.md) · [ผลทดสอบและคู่มือปฏิบัติการ](docs/ai-price-import-release-checklist.md)
+
+การเปิดใช้ในร้านจริงต้องผ่าน Staging/UAT ตาม checklist ก่อน และเปิดรับรายการใหม่ผ่านการควบคุมงานราคาโดยผู้มีสิทธิ์
 
 ปลั๊กอินสำหรับผู้ดูแลร้าน SoundDD ใช้จัดการราคาสินค้า ราคาโปร และสถานะสต็อกของ WooCommerce จากหน้าเดียว รองรับการตั้งโปรชั่วคราว ดูประวัติการแก้ไข และตรวจสอบรายการที่ต้องติดตาม
 

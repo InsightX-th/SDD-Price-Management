@@ -132,7 +132,7 @@ final class AIGateway {
                 }
                 if (AIClient::settings()['transport']!=='gateway'||!self::ready()) throw new \RuntimeException('เชื่อมต่อและตั้งค่า Gateway ก่อนทดสอบ');
                 $test=(string)($in['test']??'');
-                $request=AIClient::testRequest($test,(string)($in['text']??''));
+                $request=AIClient::testRequest($test,(string)($in['text']??''),$in['model']??null);
                 $id=hash('sha256',wp_generate_uuid4());
                 self::insert($id,'',0,get_current_user_id(),$test,self::destination(),time()+900,$request);
                 return ['id'=>$id,'state'=>'queued'];
@@ -181,6 +181,19 @@ final class AIGateway {
     public static function queue(array $job):void {
         $id=hash('sha256',$job['id'].'|'.$job['revision']);
         self::insert($id,$job['id'],$job['revision'],$job['actor'],'import',$job['destination'],$job['expires']);
+    }
+    public static function recommend(array $job,int $index,array $facts):array {
+        if (!self::ready()) throw new \RuntimeException('Gateway ยังไม่พร้อมให้คำแนะนำ');
+        $id=hash('sha256',implode('|',['recommend',$job['id'],$job['revision'],$index,get_current_user_id(),self::destination()]));
+        return self::locked(static function()use($id,$facts,$job){
+            $existing=self::find($id);
+            if ($existing&&(int)$existing['expires']<=time()) {
+                global $wpdb;$wpdb->delete(self::table(),['id'=>$id]);$existing=null;
+            }
+            if (!$existing) self::insert($id,'',$job['revision'],get_current_user_id(),'recommendation',self::destination(),time()+900,AIClient::recommendationRequest($facts)+['price_scope'=>(int)$facts['product_id']]);
+            $row=self::find($id);
+            return ['state'=>$row['state'],'result'=>in_array($row['state'],['completed','failed'],true)?self::telemetry($row):null];
+        });
     }
     private static function taskId(array $job):string {return hash('sha256',$job['id'].'|'.$job['revision']);}
     private static function telemetry(array $row):array {
@@ -256,7 +269,16 @@ final class AIGateway {
     }
     private static function request(array $row):?array {
         if ($row['destination']!==self::destination()) return null;
-        if ($row['job']==='') return json_decode($row['payload'],true);
+        if ($row['job']==='') {
+            $request=json_decode($row['payload'],true);
+            if ($row['kind']==='recommendation') {
+                $actor=get_current_user_id();wp_set_current_user((int)$row['actor']);
+                try { if (!PriceAccess::product((int)($request['price_scope']??0))) return null; }
+                finally {wp_set_current_user($actor);}
+                unset($request['price_scope']);
+            }
+            return $request;
+        }
         return AIImport::gatewayRequest($row);
     }
     private static function terminal(array $row,?array $request,?array $in,string $message=''):bool {
@@ -265,11 +287,12 @@ final class AIGateway {
         if ($request&&$in&&$message==='') {
             try {
                 $output=AIClient::response($request,(int)($in['status']??0),$in['data']??null);
-                if ($row['job']==='') $result=AIClient::testResult($row['kind'],$request,$output,max(0,min(3600000,(int)($in['ms']??0))));
+                if ($row['job']===''&&$row['kind']==='recommendation') $result=AIClient::recommendationResult($output);
+                elseif ($row['job']==='') $result=AIClient::testResult($row['kind'],$request,$output,max(0,min(3600000,(int)($in['ms']??0))));
                 else $items=AIClient::items($output);
             } catch (\Throwable $e) {$message=$e instanceof \RuntimeException?$e->getMessage():'รูปแบบผลตอบกลับ AI ไม่ถูกต้อง';}
         }
-        if ($row['job']===''&&$message!=='') $result=['ok'=>false,'message'=>$message,'ms'=>0];
+        if ($row['job']===''&&$message!=='') $result=['ok'=>false,'message'=>$message,'status'=>(int)($in['status']??0),'ms'=>0];
         $commit=static function()use($wpdb,$row,$items,$message,$result):bool {
             if ($wpdb->query('START TRANSACTION')===false) throw new \RuntimeException('เริ่มบันทึกผล Gateway ไม่สำเร็จ');
             try {

@@ -26,10 +26,11 @@
     running: "กำลังอ่าน",
     review: "เปิดตรวจ",
     cancelled: "ยกเลิกแล้ว",
+    submitted: "ส่งรายการแล้ว",
   };
   const box = (cls, ...children) =>
-    h("div", { className: "ai-" + cls }, ...children);
-  const btn = (label, onClick, primary = false, disabled = false) =>
+    h("div", { className: "ai-" + cls, ...(cls==="scroll"?{tabIndex:0,role:"region","aria-label":"ตารางข้อมูลที่เลื่อนได้"}:{}) }, ...children);
+  const btn = (label, onClick, primary = false, disabled = false, props = {}) =>
     h(
       "button",
       {
@@ -37,14 +38,39 @@
         className: primary ? "sdd-primary" : "",
         onClick,
         disabled,
+        ...props,
       },
       label,
     );
   const note = (t) => t && h("p", { className: "ai-note" }, t);
-  const money = (n) =>
-    n !== null && n !== undefined && n !== "" && Number.isFinite(Number(n))
-      ? Number(n).toLocaleString("th-TH") + " ฿"
-      : "—";
+  function priceMinor(value) {
+    const raw=String(value??"").trim();
+    if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(raw)) return null;
+    const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(raw.replaceAll(",", ""));
+    return match ? BigInt(match[1]) * 100n + BigInt((match[2] || "").padEnd(2, "0")) : null;
+  }
+  function formatMinor(value, signed = false) {
+    if (value === null) return "—";
+    const sign = value < 0n ? "−" : signed && value > 0n ? "+" : "";
+    const amount = value < 0n ? -value : value;
+    return sign + (amount / 100n).toLocaleString("th-TH") + "." + (amount % 100n).toString().padStart(2, "0");
+  }
+  const money = (value) => priceMinor(value) === null ? "—" : formatMinor(priceMinor(value)) + " ฿";
+  const priceDifference = (before, after) => {
+    const oldValue = priceMinor(before), newValue = priceMinor(after);
+    return oldValue === null || newValue === null ? null : newValue - oldValue;
+  };
+  const baseline = (row, mode) => mode === "temporary" ? row.product?.current :
+    (row.base || row.product?.base)?.[mode === "regular" ? "regular_price" : "sale_price"];
+  function validationState(row) {
+    if (row.state==="skip") return row.skip_reason==="no_change"?"no_change":row.skip_reason==="duplicate"?"duplicate":"excluded";
+    if (row.error?.includes("สินค้าซ้ำแต่ราคาต่างกัน")) return "conflict";
+    if (row.error) return "error";
+    if (row.warning&&["draft","reviewed"].includes(row.state)) return "warning";
+    return row.state;
+  }
+  const validationLabels={no_change:"ไม่เปลี่ยนราคา",duplicate:"รวมรายการซ้ำ",excluded:"ไม่รวม",conflict:"ขัดแย้ง",error:"ข้อผิดพลาด",warning:"ต้องตรวจสอบคำเตือน",reviewed:"พร้อม",draft:"รอตรวจ"};
+  const exclusionLabel=reason=>({no_change:"ราคาไม่เปลี่ยน",duplicate:"รวมรายการซ้ำ",draft:"ยังไม่ได้ตรวจ",skip:"เลือกไม่รวม",excluded_by_user:"เลือกไม่รวม",excluded_by_revision:"ไม่รวมในรายการแก้ไข"}[reason]||reason);
   const field = (label, value, set, props = {}) =>
     h(
       "label",
@@ -57,14 +83,25 @@
       }),
     );
   const link = (href, label) => h("a", { href }, label);
-  const options = (v, set, opts) =>
+  const options = (v, set, opts, label) =>
     h(
       "select",
-      { value: v, onChange: (e) => set(e.target.value) },
+      { value: v, onChange: (e) => set(e.target.value), "aria-label": label },
       Object.entries(opts).map(([value, name]) =>
         h("option", { key: value, value }, name),
       ),
     );
+  function ChoiceGroup({legend,name,value,onChange,choices}) {
+    return h("fieldset",{className:"ai-choice-group"},h("legend",null,legend),
+      h("div",{className:"ai-choice-grid"},choices.map(choice=>
+        h("label",{key:choice.value,className:"ai-choice"+(value===choice.value?" ai-choice-selected":"")},
+          h("input",{type:"radio",name,value:choice.value,checked:value===choice.value,onChange:()=>onChange(choice.value)}),
+          h("span",{className:"ai-choice-text"},h("strong",null,choice.label),choice.description&&h("small",null,choice.description))))));
+  }
+  const executionChoices=[
+    {value:"immediate",label:"ปรับราคาทันที",description:"หลังยืนยันหรือได้รับอนุมัติ"},
+    {value:"scheduled",label:"ตั้งเวลาปรับราคาล่วงหน้า",description:"ระบุวันและเวลาเริ่มใช้ราคา"}
+  ];
   async function ocrWorker(cfg) {
     const root = new URL("../ocr/", new URL(cfg.aiAssets, location.href)).href;
     const { default: engine } = await import(root + "tesseract.esm.min.js");
@@ -154,6 +191,8 @@
       [results, R] = state({}),
       [saved, mark] = state(false),
       [dirty, setDirty] = state(false);
+    const modelOnly = ref(false);
+    const revision = ref(0);
     effect(() => {
       run(async () => S(await api("ai/settings")));
     }, []);
@@ -173,10 +212,13 @@
     }, [isGateway]);
     if (!s) return "กำลังอ่านการตั้งค่า…";
     const set = (k) => (v) => {
+      const keepModels = k === "model" && (!dirty || modelOnly.current);
+      modelOnly.current = keepModels;
+      revision.current++;
       S({ ...s, [k]: v });
       setDirty(true);
       mark(false);
-      R({});
+      R(keepModels ? { connection: results.connection } : {});
     };
     const tests = {
       connection: "Connection",
@@ -185,15 +227,20 @@
       json: "Structured JSON",
       ...(s.ocr ? { ocr: "Document Extraction · OCR + AI" } : { document: "Document Extraction" }),
     };
-    const canTest = !dirty && (isGateway ? gateway?.ready && gateway?.online && !gateway?.paused : s.has_key);
-    async function testOne(test) {
+    const canTest = (!dirty || modelOnly.current) && !!s.model?.trim() &&
+      (isGateway ? gateway?.ready && gateway?.online && !gateway?.paused : s.has_key);
+    const checks = Object.keys(tests).filter(test => test !== "connection");
+    const ready = checks.every(test => results[test]?.ok);
+    const models = results.connection?.models;
+    async function testOne(test, version) {
       setRunningTest(test);
+      let result;
       try {
         const started = performance.now();
         const text = test === "ocr" ? await sampleText(cfg) : undefined;
-        let result;
+        const input = { test, text, model: s.model };
         if (isGateway) {
-          const task = await api("ai/gateway/test", { test, text });
+          const task = await api("ai/gateway/test", input);
           while (performance.now() - started < 300000) {
             await new Promise((resolve) => setTimeout(resolve, 2000));
             const status = await api("ai/gateway/test-result", { id: task.id });
@@ -204,13 +251,34 @@
           }
           if (!result) throw Error("ยังไม่ได้ผลทดสอบ ตรวจสอบ Gateway และคิวงานแล้วลองอีกครั้ง");
         } else {
-          result = await api("ai/test", { test, text });
+          result = await api("ai/test", input);
         }
         result.ms = Math.round(performance.now() - started);
-        R((prev) => ({ ...prev, [test]: result }));
       } catch (err) {
-        R((prev) => ({ ...prev, [test]: { ok: false, message: err.message, ms: 0 } }));
+        result = { ok: false, message: err.message, ms: 0 };
       } finally { setRunningTest(""); }
+      if (revision.current === version) R(prev => ({ ...prev, [test]: result }));
+      return result;
+    }
+    function runTests(sequence) {
+      return run(async () => {
+        const version = revision.current;
+        let chatPassed = results.model?.ok;
+        R(prev => {
+          const next = { ...prev };
+          for (const test of sequence) delete next[test];
+          if (sequence.includes("model") || sequence.includes("json")) delete next.json_plain;
+          return next;
+        });
+        for (const test of sequence) {
+          if (revision.current !== version) break;
+          const result = await testOne(test, version);
+          if (test === "model") chatPassed = result.ok;
+          if (test === "json" && result.status === 400 && chatPassed && revision.current === version) {
+            await testOne("json_plain", version);
+          }
+        }
+      });
     }
     return box(
       "settings",
@@ -344,10 +412,13 @@
             "บันทึกการตั้งค่า",
             () =>
               run(async () => {
-                S(await api("ai/settings", s));
+                const value = await api("ai/settings", s);
+                if (value.model !== s.model || !modelOnly.current) R({});
+                modelOnly.current = false;
+                revision.current++;
+                S(value);
                 setDirty(false);
                 mark(true);
-                R({});
               }),
             true,
             busy,
@@ -359,11 +430,11 @@
         "card",
         h("h2", null, "ทดสอบทีละขั้นตอน"),
         note(
-          dirty
+          dirty && !modelOnly.current
             ? "บันทึกการตั้งค่าก่อนทดสอบ"
-            : "ทดสอบกับค่าที่บันทึกล่าสุด ใช้ข้อมูลตัวอย่างเท่านั้น",
+            : "ทดสอบด้วยข้อมูลตัวอย่างและ Model ID ที่เลือก การนำเข้าจริงใช้ค่าที่บันทึกไว้",
         ),
-        results.connection?.models?.length > 0 &&
+        models?.length > 0 &&
           h(
             "label",
             null,
@@ -371,27 +442,36 @@
             h(
               "select",
               {
-                value: results.connection.models.includes(s.model)
-                  ? s.model
-                  : "",
+                value: models.includes(s.model) ? s.model : "",
+                disabled: busy,
                 onChange: (e) => set("model")(e.target.value),
               },
               h("option", { value: "", disabled: true }, "เลือกโมเดล"),
-              results.connection.models.map((id) =>
+              models.map((id) =>
                 h("option", { key: id, value: id }, id),
               ),
             ),
           ),
-        btn("ทดสอบทั้งหมด", () => run(async () => {
-          R({}); for (const test of Object.keys(tests)) await testOne(test);
-        }), true, busy || !canTest),
+        box("bar",
+          btn("ทดสอบโมเดลที่เลือก", () => runTests(checks), true, busy || !canTest),
+          btn("ทดสอบทั้งหมด", () => runTests(Object.keys(tests)), false, busy || !canTest)),
+        h("p", { role: "status", className: ready ? "ai-ok" : "ai-note" },
+          ready ? (dirty ? "ผ่านทุกขั้นตอนสำหรับโมเดลที่เลือก กรุณาบันทึกก่อนนำเข้า" :
+            s.enabled ? "พร้อมนำเข้าราคา" : "ผ่านทุกขั้นตอน เปิดใช้งาน AI Price Import ก่อนนำเข้า") :
+            "ต้องผ่านภาษาไทย, Structured JSON และการอ่านราคาตัวอย่าง 4242" + (s.ocr ? "" : " รวมถึง Vision")),
         Object.entries(tests).map(([test, name]) =>
           h("div", { key: test, className: "ai-test" },
-            btn("Test " + name, () => run(() => testOne(test)), false, busy || !canTest),
+            btn("Test " + name, () => runTests([test]), false, busy || !canTest),
             runningTest === test && h("span", { role: "status" }, "กำลังทดสอบ…"),
             results[test] && h("span", {
-                className: results[test].ok ? "ai-ok" : "ai-error",
-              }, results[test].message + " · " + results[test].ms + " ms")
+                className: test === "connection" && models ? "ai-note" : results[test].ok ? "ai-ok" : "ai-error",
+              }, (test === "connection" && models
+                ? (models.includes(s.model) ? "พบ Model ID ในรายการจากเซิร์ฟเวอร์" : "เชื่อมต่อได้ แต่ไม่พบ Model ID ในรายการ")
+                : results[test].message) + " · " + results[test].ms + " ms"),
+            test === "json" && runningTest === "json_plain" && note("กำลังทดสอบ JSON โดยตัด response_format ออก…"),
+            test === "json" && results.json_plain && note("ทดสอบโดยตัด response_format ออก · " +
+              (results.json_plain.ok ? "ได้ JSON ถูกต้อง การนำเข้าจริงยังต้องผ่าน Structured JSON" : results.json_plain.message) +
+              " · " + results.json_plain.ms + " ms")
           )
         ),
         note("OpenAI Compatible · ครั้งละ 1 งาน · เก็บเอกสารและร่าง 7 วัน"),
@@ -459,11 +539,11 @@
       await doc.destroy();
     }
   }
-  function Upload({ api, cfg, run, busy, open }) {
+  function Upload({ api, cfg, run, busy, open, legacyTemporary=false }) {
     const [ocr, setOCR] = state(false);
     const [list, L] = state([]),
       [files, F] = state([]),
-      [mode, M] = state("temporary"),
+      [mode, M] = state(legacyTemporary?"temporary":"regular"),
       [enabled, E] = state(null),
       [progress, P] = state(""),
       [repeat, D] = state(false);
@@ -487,6 +567,14 @@
       );
     }
     const [gatewayStatus, setGatewayStatus] = state(null);
+    const [templateOnly, setTemplateOnly] = state(false);
+    const [execution,setExecution]=state("immediate"),[date,setDate]=state(""),[time,setTime]=state("00:00");
+    const priceTypes=[
+      {value:"regular",label:"ราคาปกติ",description:"เปลี่ยนราคาขายปกติ"},
+      {value:"permanent",label:"ราคาโปรถาวร",description:"ลดราคาโดยไม่มีวันสิ้นสุด"}
+    ];
+    if(cfg.canApprovePrices===true||cfg.canImportPromotions===true)priceTypes.push({value:"temporary",label:"โปรชั่วคราว",description:"กำหนดวันเริ่ม–สิ้นสุดและคืนราคาเดิม"});
+    const useTemplate = templateOnly && mode !== "temporary";
     const input = ref(null);
     const add = (fs) => {
       const added = Array.from(fs);
@@ -535,6 +623,8 @@
         hash,
         name: files[0].name,
         repeat,
+        template_only: useTemplate,
+        ...(mode!=="temporary"?{price_settings:{execution,date,time}}:{}),
       });
       let worker;
       try {
@@ -589,7 +679,7 @@
             "อ่านข้อความ PDF หรือ OCR ในเครื่อง · เปิดหน้านี้ไว้จนกว่าจะอัปโหลดครบทุกหน้า",
           ),
         enabled === false &&
-          note("ยังไม่ได้เปิด AI กรุณาตั้งค่าการเชื่อมต่อก่อนวิเคราะห์"),
+          note("ยังไม่ได้เปิด AI สามารถใช้ไฟล์ตัวอย่างเพื่อตรวจสอบราคาปกติหรือราคาโปรถาวรได้"),
         gatewayStatus && h("div", { className: "ai-gateway-panel" },
           h("strong", null, gatewayStatus.online ? "● Gateway ออนไลน์" : "○ Gateway ออฟไลน์"),
           note(!gatewayStatus.ready ? "ผู้ดูแลต้องเชื่อมต่อและตั้งค่า Gateway ก่อน" :
@@ -632,7 +722,15 @@
             btn("นำออก", () => F(files.filter((_, j) => j !== i)), false, busy),
           ),
         ),
-        h("label", null, "ประเภทการปรับราคา", options(mode, M, modes)),
+        h(ChoiceGroup,{legend:"ประเภทราคา",name:"price-type",value:mode,onChange:M,choices:priceTypes}),
+        mode==="temporary"?note("กำหนดวันเริ่มและวันสิ้นสุดของโปรแต่ละสินค้าในขั้นตรวจสอบและแก้ไข"):box("schedule-panel",
+          h(ChoiceGroup,{legend:"ราคาใหม่มีผลเมื่อใด?",name:"upload-price-execution",value:execution,onChange:setExecution,choices:executionChoices}),
+          execution==="scheduled"&&box("bar",field("วันที่เริ่มใช้ราคาใหม่",date,setDate,{type:"date"}),field("เวลาเริ่มใช้ราคาใหม่",time,setTime,{type:"time"}),note("เวลาประเทศไทย (GMT+7) · 00:00 น. คือเวลาเริ่มต้นของวันที่เลือก")),
+          note("สามารถแก้ไขวันและเวลาได้ก่อนยืนยันรายการราคา")),
+        mode !== "temporary" && h("div", null,
+          h("label", null, h("input", { type: "checkbox", checked: useTemplate, onChange: (e) => setTemplateOnly(e.target.checked) }),
+            " อ่านตารางและเลือกคอลัมน์โดยตรง (ไม่ต้องใช้ AI)"),
+          h("a", { className: "sdd-ai-link", href: "data:text/csv;charset=utf-8,SKU%2Cnew_price%2Cname%0D%0A", download: "price-import-template.csv" }, "ดาวน์โหลดไฟล์ตัวอย่าง CSV")),
         note("ใช้ราคาจากช่องทาง Website / End User เท่านั้น"),
         mode === "regular" && ocr && note("ตาราง PDF ที่ระบุ SKU และ Retail ชัดเจนจะอ่านจากข้อความโดยตรงก่อนใช้ AI"),
         h(
@@ -649,7 +747,7 @@
           "วิเคราะห์ไฟล์ →",
           () => run(upload),
           true,
-          busy || !enabled || !files.length || (gatewayStatus && !gatewayStatus.ready),
+          busy || !files.length || (mode!=="temporary"&&execution==="scheduled"&&(!date||!time)) || (useTemplate ? files.some((f) => !/\.(xlsx|csv)$/i.test(f.name)) : !enabled || (gatewayStatus && !gatewayStatus.ready)),
         ),
         progress,
       ),
@@ -713,11 +811,12 @@
       ),
     );
   }
-  function Source({ job, r, api, busy, retry }) {
+  function Source({ job, r, api, busy, retry, manualMap }) {
     const [page, P] = state(r?.page || 0),
       [src, S] = state(null),
       [zoom, Z] = state(100),
       [error, E] = state("");
+    const [skuColumn,setSkuColumn]=state(""),[priceColumn,setPriceColumn]=state(""),[nameColumn,setNameColumn]=state("0");
     const target = ref(null);
     effect(() => {
       P(r?.page || 0);
@@ -726,6 +825,7 @@
       let live = true;
       S(null);
       E("");
+      setSkuColumn("");setPriceColumn("");setNameColumn("0");
       api("ai/imports/" + job.id + "/pages/" + page)
         .then((v) => {
           if (live) S(v);
@@ -765,11 +865,11 @@
                 : p.state === "empty"
                   ? " (ไม่มีรายการ)"
                   : ""),
-          ),
+          ), "หน้าเอกสารต้นฉบับ"
         ),
-        btn("−", () => Z(Math.max(50, zoom - 25))),
+        btn("−", () => Z(Math.max(50, zoom - 25)),false,zoom<=50,{"aria-label":"ย่อเอกสารต้นฉบับ"}),
         zoom + "%",
-        btn("+", () => Z(Math.min(300, zoom + 25))),
+        btn("+", () => Z(Math.min(300, zoom + 25)),false,zoom>=300,{"aria-label":"ขยายเอกสารต้นฉบับ"}),
       ),
       ["error", "empty"].includes(meta.state) &&
         box(
@@ -777,6 +877,11 @@
           meta.error || "AI ไม่พบสินค้าในหน้านี้",
           btn("อ่านหน้านี้ใหม่", () => retry(page), false, busy),
         ),
+      ["error","empty"].includes(meta.state)&&src?.cells&&job.mode!=="temporary"&&h("fieldset",null,h("legend",null,"กำหนดคอลัมน์จากไฟล์โดยตรง"),
+        h("label",null,"คอลัมน์ SKU",options(skuColumn,setSkuColumn,{"":"เลือก",...Object.fromEntries(src.header.map((name,i)=>[String(i+1),name||"คอลัมน์ "+(i+1)]))})),
+        h("label",null,"คอลัมน์ราคาใหม่",options(priceColumn,setPriceColumn,{"":"เลือก",...Object.fromEntries(src.header.map((name,i)=>[String(i+1),name||"คอลัมน์ "+(i+1)]))})),
+        h("label",null,"คอลัมน์ชื่อสินค้า (ถ้ามี)",options(nameColumn,setNameColumn,{"0":"ไม่ระบุ",...Object.fromEntries(src.header.map((name,i)=>[String(i+1),name||"คอลัมน์ "+(i+1)]))})),
+        btn("นำเข้าตามคอลัมน์ที่เลือก",()=>manualMap(page,{sku_column:Number(skuColumn),price_column:Number(priceColumn),name_column:Number(nameColumn)}),true,busy||!skuColumn||!priceColumn||skuColumn===priceColumn)),
       !active && r && btn("กลับหน้าสินค้าที่เลือก", () => P(r.page)),
       src?.image &&
         note(
@@ -848,6 +953,7 @@
       [loading, setLoading] = state(false),
       [error, setError] = state(""),
       [verifiedPrice, setVerifiedPrice] = state(false);
+    const [remapReason,setRemapReason]=state("");
     const needsKindConfirmation = restrictedKind(row);
     const request = ref(0),
       searchField = ref(null);
@@ -953,6 +1059,7 @@
           }),
           " ตรวจต้นฉบับแล้ว ราคาที่จะปรับเป็นราคาขายตรงของสินค้าที่เลือก ใช้ได้โดยไม่มีเงื่อนไขเพิ่มเติม"
         ),
+      row.sku&&result?.items.some(p=>p.sku!==row.sku)&&field("เหตุผลเมื่อเลือก SKU ต่างจากเอกสาร",remapReason,setRemapReason),
       result &&
         box(
           "matches",
@@ -973,10 +1080,10 @@
               {
                 key: p.id,
                 type: "button",
-                disabled: busy || !!reason || (needsKindConfirmation && !verifiedPrice),
+                disabled: busy || !!reason || (needsKindConfirmation && !verifiedPrice) || (!!row.sku&&p.sku!==row.sku&&!remapReason.trim()),
                 onClick: () => {
                   toggle(false);
-                  pick(p, needsKindConfirmation && verifiedPrice);
+                  pick(p, needsKindConfirmation && verifiedPrice, remapReason);
                 },
               },
               h("strong", null, p.name),
@@ -1012,6 +1119,13 @@
       [summary, U] = state(""),
       [progress, P] = state(""),
       [query, T] = state("");
+    const [execution, setExecution] = state(job.price_settings?.execution||"immediate"), [date, setDate] = state(job.price_settings?.date||""), [time, setTime] = state(job.price_settings?.time||"00:00");
+    const [groupName,setGroupName]=state(job.price_settings?.group_name||""),[businessNote,setBusinessNote]=state(job.price_settings?.business_note||"");
+    const [plan, setPlan] = state(null), [warningAck, setWarningAck] = state(false), [excludeAck, setExcludeAck] = state(false);
+    const [mergeAck,setMergeAck]=state(false);
+    const [recommendation,setRecommendation]=state(null);
+    const [rowPage,setRowPage]=state(1),[rowSort,setRowSort]=state("source");
+    const [selectedRows,setSelectedRows]=state([]),[bulkAction,setBulkAction]=state("");
     const input = ref(),
       lock = ref(false),
       timer = ref(),
@@ -1024,11 +1138,31 @@
     const ready = rows.filter((v) => v.state === "reviewed"),
       saved = rows.filter((v) => v.state === "saved");
     const editable = r && canMatch(r) && !restrictedKind(r);
-    const reviewCard = ref(null);
-    function pick(p, overrideKind = false) {
+    const reviewCard = ref(null),confirmationHeading=ref(null),summaryTrigger=ref(null),returnFocus=ref(false);
+    effect(()=>{
+      if (summary==="schedule"&&plan) {
+        confirmationHeading.current?.focus();
+        returnFocus.current=true;
+      } else if (returnFocus.current&&!summary) {
+        summaryTrigger.current?.focus();
+        returnFocus.current=false;
+      }
+    },[summary,plan]);
+    effect(()=>setRecommendation(null),[i,job.revision]);
+    async function recommend() {
+      setRecommendation(null);const request={revision:job.revision,index:i};
+      for(let attempt=0;attempt<40;attempt++) {
+        const response=await api(base+"recommend",request);
+        if(response.state==="completed") {setRecommendation(response.result);return;}
+        if(response.state==="failed"||response.state==="cancelled")throw Error(response.result?.message||"AI ไม่สามารถให้คำแนะนำได้ กรุณาตรวจสอบข้อมูลด้วยตนเอง");
+        await new Promise(resolve=>setTimeout(resolve,5000));
+      }
+      throw Error("AI ยังวิเคราะห์ไม่เสร็จ กรุณาลองเปิดคำแนะนำอีกครั้ง");
+    }
+    function pick(p, overrideKind = false, remapReason = "") {
       // Use the explicit product and classification for this request; the server
       // returns a fresh draft before any price can be reviewed.
-      run(() => save({ picked: p.id, overrideKind }));
+      run(() => save({ picked: p.id, overrideKind, remapReason }));
     }
     function change(patch) {
       generation.current++;
@@ -1048,6 +1182,7 @@
       next = null,
       picked = null,
       overrideKind = false,
+      remapReason = "",
     } = {}) {
       if (lock.current) return;
       clearTimeout(timer.current);
@@ -1057,10 +1192,15 @@
         const result = await api(base + "rows/" + i, {
           revision: job.revision,
           price: d.price,
+          remove_sale: !!d.remove_sale,
+          scheduled_review: execution === "scheduled",
+          linked_sale_enabled: Object.prototype.hasOwnProperty.call(d,"linked_sale"),
+          linked_sale: d.linked_sale ?? "",
           start: d.start,
           end: d.end,
           product: picked ?? product?.id ?? 0,
           overrideKind,
+          remap_reason:remapReason,
           review,
           skip,
         });
@@ -1102,7 +1242,8 @@
           e.isComposing ||
           e.ctrlKey ||
           e.metaKey ||
-          e.altKey
+          e.altKey ||
+          !reviewCard.current?.contains(e.target)
         )
           return;
         if (e.key === "Escape" && edit) {
@@ -1147,6 +1288,23 @@
             row.state,
           ),
         );
+    const scheduleInput = () => ({revision:job.revision,execution,date,time,datetime:date + "T" + time,group_name:groupName,business_note:businessNote});
+    async function previewPriceUpdate() {
+      let preview;
+      try { preview=await api(base + "price-preview", scheduleInput()); }
+      catch(error){if(Number.isInteger(error.data?.row_index)&&rows[error.data.row_index]){move(error.data.row_index);reviewCard.current?.scrollIntoView({block:"start"});}throw error;}
+      setPlan(preview); setWarningAck(false); setExcludeAck(false);setMergeAck(false); U("schedule");
+    }
+    async function submitPriceUpdate() {
+      let result;
+      try {
+        result=await api(base + "price-submit", {...scheduleInput(),hash:plan.hash,confirmed:true,warning_ack:warningAck,exclude_ack:excludeAck,merge_ack:mergeAck});
+      } catch(error) {
+        if(error.status===409){U("");setPlan(null);setWarningAck(false);setExcludeAck(false);setMergeAck(false);}
+        throw error;
+      }
+      window.location.assign(cfg.workspaceUrl + "&ai=jobs&price_job=" + encodeURIComponent(result.id));
+    }
     async function execute() {
       let current = job;
       try {
@@ -1196,6 +1354,21 @@
         "มีข้อสังเกต " + rows.filter((v) => v.error || v.warning).length,
       ),
     );
+    if (summary === "schedule" && plan) return box("card",
+      h("h2",{ref:confirmationHeading,tabIndex:-1},cfg.canApprovePrices === false ? "ตรวจสอบก่อนส่งอนุมัติ" : "ตรวจสอบก่อนยืนยัน"),
+      h("p",null,modes[plan.type] + " · " + (plan.execution === "scheduled" ? "วันที่เริ่มใช้ราคาใหม่ " + bangkokTime(plan.effective_at) : "ปรับราคาหลังระบบดำเนินการสำเร็จ")),
+      h("p",null,"พร้อมปรับราคา " + plan.items.length + " รายการ · ราคาไม่เปลี่ยน "+plan.excluded.filter(row=>row.reason==="no_change").length+" · ไม่รวม/ข้าม "+plan.excluded.filter(row=>row.reason!=="no_change").length+" รายการ · คำเตือน "+plan.items.filter(item=>item.warning).length),
+      plan.impact&&note("ราคาเพิ่ม "+plan.impact.increase+" · ราคาลด "+plan.impact.decrease+" · เพิ่ม/ลบราคาโปร "+plan.impact.sale_add_remove+" · ราคาขายจริงคงเดิม "+plan.impact.selling_unchanged+" รายการ"),
+      h("details",{open:plan.items.length<=10},h("summary",null,"ดูรายการที่จะปรับราคา ("+plan.items.length+")"),h(PriceItems,{items:plan.items,api,run,busy})),
+      plan.excluded.length>0&&h("details",null,h("summary",null,"ดูรายการที่ไม่ถูกปรับราคา"),h("ul",null,plan.excluded.map(row=>h("li",{key:row.index},"แถว "+(row.index+1)+" · "+exclusionLabel(row.reason))))),
+      plan.execution==="scheduled"&&note("แก้ไขวันเวลา หรือยกเลิกได้ก่อนระบบเริ่มปรับราคา"),
+      plan.excluded.length > 0 && h("label",null,h("input",{type:"checkbox",checked:excludeAck,onChange:e=>setExcludeAck(e.target.checked)})," รับทราบและดำเนินการเฉพาะรายการที่พร้อม"),
+      cfg.canApprovePrices !== false && plan.items.some(item=>item.warning) && h("label",null,h("input",{type:"checkbox",checked:warningAck,onChange:e=>setWarningAck(e.target.checked)})," ยืนยันว่าตรวจสอบคำเตือนของทุกรายการแล้ว"),
+      cfg.canApprovePrices !== false && plan.items.some(item=>item.same_time_partner) && h("label",null,h("input",{type:"checkbox",checked:mergeAck,onChange:e=>setMergeAck(e.target.checked)})," ยืนยันรวมรายการที่ตั้งไว้เวลาเดียวกันเป็นการปรับราคาคู่ โดยเก็บรายการเดิมในประวัติ"),
+      cfg.canApprovePrices === false && note("ราคาใหม่จะยังไม่มีผลจนกว่าจะได้รับการอนุมัติ"),
+      plan.accept_new===false&&note("ระบบพักรับรายการปรับราคาใหม่ ยังสามารถกลับไปแก้ไขและเก็บแบบร่างได้"),
+      box("bar",btn("กลับไปแก้ไข",()=>{U("");setPlan(null);},false,busy),
+        btn(cfg.canApprovePrices === false ? "ส่งรายการเพื่ออนุมัติ" : plan.execution === "scheduled" ? "ยืนยันการตั้งเวลาปรับราคา" : "ยืนยันการปรับราคา",()=>run(submitPriceUpdate),true,busy||plan.accept_new===false||(!excludeAck&&plan.excluded.length>0)||(cfg.canApprovePrices!==false&&((!warningAck&&plan.items.some(item=>item.warning))||(!mergeAck&&plan.items.some(item=>item.same_time_partner)))))));
     if (summary)
       return box(
         "card",
@@ -1233,10 +1406,11 @@
                 [
                   "สินค้า",
                   "ราคาที่อ่านได้",
-                  "ก่อนปรับ",
-                  "ราคาที่อนุมัติ",
+                  "ราคาเดิม (฿)",
+                  "ราคาใหม่ (฿)",
+                  "ส่วนต่างราคา (฿)",
                   "รายละเอียด",
-                ].map((t) => h("th", { key: t }, t)),
+                ].map((t, index) => h("th", { key: t, className: index >= 2 && index <= 4 ? "ai-price-number" : "" }, t)),
               ),
             ),
             h(
@@ -1245,14 +1419,18 @@
               (summary === "result"
                 ? rows.map((row, index) => ({ row, index }))
                 : targets
-              ).map(({ row: v, index }) =>
-                h(
+              ).map(({ row: v, index }) => {
+                const previous = undo ? (job.mode === "temporary" ? v.price : v.after?.[job.mode === "regular" ? "regular_price" : "sale_price"]) : baseline(v, job.mode);
+                const next = undo ? (job.mode === "temporary" ? v.base?.sale_price : baseline(v, job.mode)) : v.price;
+                const delta = priceDifference(previous, next);
+                return h(
                   "tr",
                   { key: index },
                   h("td", null, v.product?.name || v.model),
                   h("td", null, v.ai),
-                  h("td", null, money(v.product?.current)),
-                  h("td", null, money(v.price)),
+                  h("td", { className: "ai-price-number" }, formatMinor(priceMinor(previous))),
+                  h("td", { className: "ai-price-number" }, formatMinor(priceMinor(next))),
+                  h("td", { className: "ai-price-number " + (delta > 0n ? "ai-price-increase" : delta < 0n ? "ai-price-decrease" : "") }, formatMinor(delta, true)),
                   h(
                     "td",
                     null,
@@ -1264,8 +1442,8 @@
                       ),
                     v.op && note(v.op),
                   ),
-                ),
-              ),
+                );
+              }),
             ),
           ),
         ),
@@ -1285,8 +1463,20 @@
             ),
         ),
       );
-    const val = Number(d?.price?.replaceAll(",", "")),
-      delta = val - Number(product?.current);
+    const oldPrice = d ? baseline(d,job.mode) : null;
+    const delta = priceDifference(oldPrice,d?.price);
+    const warningBaseline = priceMinor(oldPrice || product?.base?.regular_price);
+    const warningDelta = priceDifference(oldPrice || product?.base?.regular_price,d?.price);
+    const filteredRows=rows.map((row,index)=>({row,index,delta:priceDifference(baseline(row,job.mode),row.price)})).filter(({row,delta})=>
+      (!filter||filter===row.state||filter===validationState(row)||(filter==="unmatched"&&unmatched(row))||(filter==="issues"&&(row.error||row.warning))||(filter==="increase"&&delta>0n)||(filter==="decrease"&&delta<0n))&&[row.model,row.sku,row.product?.name,row.product?.sku,row.product?.id].join(" ").toLowerCase().includes(query.toLowerCase()));
+    if(rowSort!=="source")filteredRows.sort((a,b)=>{if(a.delta===null)return b.delta===null?0:1;if(b.delta===null)return -1;const order=a.delta>b.delta?1:a.delta<b.delta?-1:0;return rowSort==="ascending"?order:-order;});
+    const shownPage=Math.min(rowPage,Math.max(1,Math.ceil(filteredRows.length/25)));
+    const pageRows=filteredRows.slice((shownPage-1)*25,shownPage*25);
+    const selectedCount=selectedRows.length;
+    const pageSelection=[...new Set([...selectedRows,...pageRows.filter(({row})=>["draft","reviewed"].includes(row.state)).map(({index})=>index)])];
+    async function applyBulk() {
+      const updated=await api(base+bulkAction,{revision:job.revision,indices:selectedRows,confirmed:true,scheduled_review:execution==="scheduled"});open(updated);setSelectedRows([]);setBulkAction("");
+    }
     return h(
       wp.element.Fragment,
       null,
@@ -1297,6 +1487,12 @@
         edit ? "กำลังแก้ไข…" : "บันทึกร่างแล้ว",
         btn("กลับหน้างาน", home, false, busy || !!edit),
       ),
+      job.mode !== "temporary" && box("card ai-schedule-panel",
+          h("h2",null,"ตั้งค่าการปรับราคา"),
+          h(ChoiceGroup,{legend:"ราคาใหม่มีผลเมื่อใด?",name:"price-execution",value:execution,onChange:setExecution,choices:executionChoices}),
+          execution==="scheduled" && box("bar",field("วันที่เริ่มใช้ราคาใหม่",date,setDate,{type:"date"}),field("เวลาเริ่มใช้ราคาใหม่",time,setTime,{type:"time"}),note("เวลาประเทศไทย (GMT+7) · 00:00 น. คือเวลาเริ่มต้นของวันที่เลือก · ตั้งล่วงหน้าอย่างน้อย "+(cfg.priceLeadSeconds||60)+" วินาที")),
+          h("details",null,h("summary",null,"ชื่อชุดและหมายเหตุ (ถ้ามี)"),field("ชื่อชุดปรับราคา",groupName,setGroupName,{maxLength:120}),field("หมายเหตุ",businessNote,setBusinessNote,{maxLength:300})),
+          btn("บันทึกการตั้งค่าแบบร่าง",()=>run(async()=>open(await api(base+"price-settings",scheduleInput()))),false,busy||!!edit)),
       rows.some((row) => row.origin === "pdf_table") &&
         note("อ่านจากตาราง PDF โดยตรง " + rows.filter((row) => row.origin === "pdf_table").length + " รายการ" +
           (rows.some((row) => row.origin !== "pdf_table") ? " · รายการอื่นอ่านผ่าน AI" : " · ไม่เรียก AI")),
@@ -1304,15 +1500,15 @@
         note("บางหน้าอ่านไม่ได้หรือไม่มีรายการ ตรวจสอบในเมนูหน้าเอกสาร"),
       box(
         "split",
-        h(Source, { job, r, api, busy: busy || !!edit, retry }),
-        h("div", { className: "ai-card", ref: reviewCard },
+        h(Source, { job, r, api, busy: busy || !!edit, retry, manualMap:(index,mapping)=>run(async()=>open(await api(base+"manual-map",{revision:job.revision,index,...mapping}))) }),
+        h("div", { className: "ai-card", ref: reviewCard, tabIndex:0, role:"region","aria-label":"ตรวจสอบรายการสินค้า" },
           d
             ? h(
                 wp.element.Fragment,
                 null,
                 box(
                   "bar",
-                  btn("←", () => select(i - 1), false, busy || !i),
+                  btn("←", () => select(i - 1), false, busy || !i,{"aria-label":"รายการก่อนหน้า"}),
                   options(
                     i,
                     (n) => select(+n),
@@ -1324,13 +1520,14 @@
                         (v.model || v.sku) +
                         " · " +
                         states[v.state],
-                    ),
+                    ), "เลือกรายการในเอกสาร"
                   ),
                   btn(
                     "→",
                     () => select(i + 1),
                     false,
                     busy || i >= rows.length - 1,
+                    {"aria-label":"รายการถัดไป"},
                   ),
                 ),
                 h("h2", null, [d.brand, d.model].join(" ") || d.sku),
@@ -1382,7 +1579,7 @@
                   ),
                   box(
                     "value",
-                    d.origin === "pdf_table" ? "ราคาจากตาราง PDF" : "AI อ่านได้",
+                    d.origin === "pdf_table" ? "ราคาจากตาราง PDF" : d.origin === "price_template" ? "ราคาจากไฟล์" : "AI อ่านได้",
                     h(
                       "strong",
                       null,
@@ -1398,11 +1595,15 @@
                     className: "ai-price",
                     inputMode: "decimal",
                     ref: input,
-                    disabled: !editable,
+                    disabled: !editable || !!d.remove_sale,
                     readOnly: busy,
                     onFocus: (e) => e.target.select(),
                   },
                 ),
+                job.mode === "permanent" && editable && h("label",null,h("input",{type:"checkbox",checked:!!d.remove_sale,onChange:e=>change({remove_sale:e.target.checked,price:e.target.checked?"":d.ai})})," ลบราคาโปรถาวรอย่างชัดเจน"),
+                job.mode === "regular" && editable && product?.base?.sale_price && h("details",null,h("summary",null,"ปรับราคาโปรถาวรที่เชื่อมโยง"),
+                  h("label",null,h("input",{type:"checkbox",checked:Object.prototype.hasOwnProperty.call(d,"linked_sale"),onChange:e=>{if(e.target.checked)change({linked_sale:product.base.sale_price});else{const next={...d};delete next.linked_sale;generation.current++;D({...next,state:"draft"});}}})," เปลี่ยนราคาโปรพร้อมราคาปกติ"),
+                  Object.prototype.hasOwnProperty.call(d,"linked_sale")&&h(wp.element.Fragment,null,field("ราคาโปรใหม่",d.linked_sale,linked_sale=>change({linked_sale}),{inputMode:"decimal"}),btn("ลบราคาโปรเดิม",()=>change({linked_sale:""}),false,busy),d.linked_sale===""&&note("ยืนยันลบราคาโปรเมื่อปรับราคาปกติ"))),
                 box(
                   "bar",
                   d.price !== d.ai && "แก้ไขจากค่า AI",
@@ -1413,16 +1614,7 @@
                       false,
                       busy,
                     ),
-                  product?.id &&
-                    val > 0 &&
-                    Number.isFinite(delta) &&
-                    "ต่าง " +
-                      money(delta) +
-                      (Number(product.current) > 0
-                        ? " (" +
-                          ((100 * delta) / product.current).toFixed(1) +
-                          "%)"
-                        : ""),
+                  product?.id && delta !== null && "ส่วนต่างราคา " + formatMinor(delta, true) + " ฿",
                 ),
                 job.mode === "temporary" &&
                   box(
@@ -1462,16 +1654,18 @@
                       after(d),
                   ),
                 job.mode === "permanent" &&
-                  note("บันทึกทันทีและล้างตารางโปรเดิม"),
-                product?.current > 0 &&
-                  Math.abs(delta) * 100 >=
-                    cfg.warningPercent * product.current &&
+                  note(execution==="scheduled"?"ราคาโปรถาวรมีผลตามวันที่และเวลาที่อนุมัติ โดยไม่มีวันสิ้นสุด":"ราคาโปรถาวรมีผลหลังยืนยันและระบบบันทึกสำเร็จ โดยไม่มีวันสิ้นสุด"),
+                warningBaseline !== null && warningBaseline > 0n && warningDelta !== null &&
+                  (warningDelta < 0n ? -warningDelta : warningDelta) * 100n >=
+                    BigInt((job.mode==="temporary"?cfg.warningPercent:cfg.priceWarningPercent)||50) * warningBaseline &&
                   note(
                     "⚠ ราคาเปลี่ยนเกินเกณฑ์ " +
-                      cfg.warningPercent +
+                      ((job.mode==="temporary"?cfg.warningPercent:cfg.priceWarningPercent)||50) +
                       "% โปรดตรวจอีกครั้ง",
                   ),
                 note(d.warning),
+                job.mode!=="temporary"&&editable&&product?.id&&(d.warning||d.error||warningDelta!==null)&&h("details",null,h("summary",null,"คำแนะนำสำหรับการตรวจสอบราคา"),
+                  btn("ขอคำแนะนำจาก AI",()=>run(recommend),false,busy||!!edit),recommendation&&h("div",null,note(recommendation.reason),recommendation.action==="keep_current"&&btn("ใช้ราคาปัจจุบันในแบบร่าง",()=>change({price:product.base[job.mode==="regular"?"regular_price":"sale_price"],remove_sale:job.mode==="permanent"&&!product.base.sale_price}),false,busy),note("การเลือกคำแนะนำจะเปลี่ยนเฉพาะแบบร่าง และต้องตรวจสอบใหม่"))),
                 product?.blocked && note("พบโปรชั่วคราวที่ยังไม่ปิด"),
                 d.error && h("p", { className: "ai-error" }, d.error),
                 editable &&
@@ -1496,25 +1690,24 @@
                       busy || !product?.id,
                     ),
                   ),
-                note(
-                  "Enter ตรวจแล้ว · E แก้ราคา · S ข้าม · Esc ยกเลิกการพิมพ์",
-                ),
+                note("เมื่อโฟกัสในแผงรายการ: Enter ตรวจแล้ว · E แก้ราคา · S ข้าม · Esc ยกเลิกการพิมพ์"),
               )
             : "ไม่พบสินค้า ลองอ่านหน้าที่มีปัญหาใหม่",
         ),
       ),
-      box(
-        "card",
-        box(
+      box("card",
+        box("review-table",box(
           "bar",
-          field("ค้นหารายการ", query, T),
-          options(filter, F, {
+          field("ค้นหารายการ", query, value=>{T(value);setRowPage(1);}),
+          options(filter, value=>{F(value);setRowPage(1);}, {
             "": "ทุกสถานะ",
             unmatched: "ยังไม่จับคู่ (" + rows.filter(unmatched).length + ")",
-            ...states,
-          }),
+            issues:"ต้องตรวจสอบ",increase:"ราคาเพิ่ม",decrease:"ราคาลด",
+            ...states,...(job.mode!=="temporary"?validationLabels:{}),
+          },"สถานะรายการ"),
+          h("label",null,"เรียงตาม",options(rowSort,value=>{setRowSort(value);setRowPage(1);},{source:"ลำดับเอกสาร",ascending:"ส่วนต่างน้อยไปมาก",descending:"ส่วนต่างมากไปน้อย"})),
           box("grow"),
-          cfg.canRollback &&
+          cfg.canApprovePrices!==false&&cfg.canRollback &&
             btn(
               "ตรวจสอบการย้อนกลับ",
               () => U("rollback"),
@@ -1524,45 +1717,20 @@
                 !rows.some((v) => ["saved", "undoing"].includes(v.state)),
             ),
           btn(
-            "ดูสรุปและยืนยัน " + ready.length + " รายการ",
-            () => U("confirm"),
+            "ตรวจสอบสรุป " + ready.length + " รายการ",
+            () => job.mode === "temporary" ? U("confirm") : run(previewPriceUpdate),
             true,
             busy ||
               !!edit ||
-              !rows.some((v) => ["reviewed", "writing"].includes(v.state)),
+              !rows.some((v) => ["reviewed", "writing"].includes(v.state)) || (job.mode!=="temporary"&&execution==="scheduled"&&(!date||!time)),{ref:summaryTrigger},
           ),
         ),
-        box(
-          "list",
-          rows.map(
-            (v, k) =>
-              (!filter ||
-                filter === v.state ||
-                (filter === "unmatched" && unmatched(v))) &&
-              [v.model, v.sku, v.product?.name, v.product?.sku, v.product?.id]
-                .join(" ")
-                .toLowerCase()
-                .includes(query.toLowerCase()) &&
-              h(
-                "button",
-                {
-                  key: k,
-                  "aria-pressed": i === k,
-                  disabled: busy,
-                  onClick: () => openRow(k),
-                },
-                h("span", null, k + 1 + ". " + (v.model || v.sku)),
-                h("span", null, v.price || "—"),
-                h(
-                  "span",
-                  null,
-                  unmatched(v)
-                    ? "ค้นหาสินค้า" + (v.state === "skip" ? " · ข้าม" : "")
-                    : states[v.state] + (v.error ? " ⚠" : ""),
-                ),
-              ),
-          ),
-        ),
+        execution==="scheduled"&&note("ราคาเดิมในตารางนี้คือราคาปัจจุบัน · ตรวจสอบสรุปเพื่อดูราคาตามลำดับเวลาที่มีผล"),
+        box("bar",btn("เลือกแถวบนหน้านี้",()=>setSelectedRows(pageSelection),false,busy||pageSelection.length>50),btn("ล้างการเลือก",()=>setSelectedRows([]),false,busy||!selectedCount),"เลือก "+selectedCount+" / 50 แถว",btn("ตรวจสอบแถวที่เลือก",()=>setBulkAction("bulk-review"),false,busy||!!edit||!selectedCount),btn("ไม่รวมแถวที่เลือก",()=>setBulkAction("bulk-exclude"),false,busy||!!edit||!selectedCount)),
+        bulkAction&&box("card",h("p",null,bulkAction==="bulk-review"?"ยืนยันว่าได้ตรวจต้นฉบับและราคาของแถวที่เลือก "+selectedCount+" แถวแล้ว ระบบจะตรวจเฉพาะ SKU ที่จับคู่ชัดเจน":"ยืนยันไม่รวม "+selectedCount+" แถวจากชุดปรับราคา"),box("bar",btn("กลับ",()=>setBulkAction("")),btn("ยืนยันการเลือก",()=>run(applyBulk),true,busy))),
+        !filteredRows.length?note("ไม่พบรายการที่ตรงกับตัวกรอง"):box("scroll",h("table",null,h("thead",null,h("tr",null,["เลือก","สินค้า / SKU","ราคาเดิม (฿)","ราคาใหม่ (฿)","ส่วนต่างราคา (฿)","สถานะ",""].map((title,index)=>h("th",{key:title,scope:"col",className:index>1&&index<5?"ai-price-number":""},title)))),
+          h("tbody",null,pageRows.map(({row:v,index:k,delta})=>h("tr",{key:k},h("td",null,h("input",{type:"checkbox","aria-label":"เลือกแถว "+(k+1),checked:selectedRows.includes(k),disabled:busy||(!selectedRows.includes(k)&&selectedCount>=50)||!["draft","reviewed"].includes(v.state),onChange:e=>setSelectedRows(e.target.checked?[...selectedRows,k]:selectedRows.filter(index=>index!==k))})),h("td",null,h("strong",null,v.product?.name||v.model||v.sku),note(v.product?.sku||v.sku)),h("td",{className:"ai-price-number"},formatMinor(priceMinor(baseline(v,job.mode)))),h("td",{className:"ai-price-number"},formatMinor(priceMinor(v.price))),h("td",{className:"ai-price-number "+(delta>0n?"ai-price-increase":delta<0n?"ai-price-decrease":"")},formatMinor(delta,true)),h("td",null,unmatched(v)?"ยังไม่จับคู่":job.mode==="temporary"?states[v.state]:(validationLabels[validationState(v)]||states[v.state]),v.error&&note(v.error)),h("td",null,h("button",{type:"button","aria-pressed":i===k,disabled:busy,onClick:()=>openRow(k)},"ตรวจสอบ"))))))),
+        box("bar",btn("ก่อนหน้า",()=>setRowPage(shownPage-1),false,busy||shownPage<=1),"หน้า "+shownPage+" / "+Math.max(1,Math.ceil(filteredRows.length/25))+" · "+filteredRows.length+" รายการ",btn("ถัดไป",()=>setRowPage(shownPage+1),false,busy||shownPage*25>=filteredRows.length))),
       ),
     );
   }
@@ -1571,8 +1739,172 @@
     const value = Math.floor(seconds);
     return value < 60 ? value + " วินาที" : Math.floor(value / 60) + " นาที " + (value % 60) + " วินาที";
   }
+  const priceJobStates = {pending_approval:"รออนุมัติ",scheduled:"ตั้งเวลาไว้",processing:"กำลังปรับราคา",needs_review:"ต้องตรวจสอบ",completed:"สำเร็จ",partial_success:"สำเร็จบางส่วน",failed:"ไม่สำเร็จ",cancelled:"ยกเลิก",changes_requested:"ส่งกลับแก้ไข",rejected:"ไม่อนุมัติ",superseded:"ถูกแทนที่",sync_pending:"ปรับราคาแล้ว · กำลังอัปเดตหน้าร้าน",sync_failed:"ปรับราคาแล้ว · ต้องตรวจสอบหน้าร้าน"};
+  const auditLabels={...priceJobStates,submitted:"ส่งรายการเพื่ออนุมัติ",confirmed:"ยืนยันรายการ",approved:"อนุมัติรายการ",price_committed:"บันทึกราคาแล้ว",item_superseded:"แทนที่รายการสินค้า",dependency_cancelled:"รายการที่เกี่ยวข้องต้องตรวจสอบใหม่",sync_retry:"ลองอัปเดตหน้าร้านใหม่",reconciled_receipt:"ตรวจพบผลคำสั่งเดิม",reconciled_uncommitted:"ตรวจพบคำสั่งเดิมยังไม่บันทึก",rules_updated:"เปลี่ยนกฎการปรับราคา",execution_controls_changed:"เปลี่ยนการควบคุมงาน"};
+  const ruleLabels={warning_percent:"เกณฑ์คำเตือน (%)",lead_seconds:"เวลาขั้นต่ำ (วินาที)",grace_seconds:"เวลาล่าช้าที่อนุญาต (วินาที)",below_cost:"ราคาขายต่ำกว่าต้นทุน",missing_cost:"ไม่มีข้อมูลต้นทุน",cost_basis_confirmed:"ยืนยันฐานต้นทุน",email_notifications:"การแจ้งเตือนอีเมล",accept_new:"รับรายการใหม่",execute:"ดำเนินงาน",version:"เวอร์ชัน"};
+  const auditValue=value=>typeof value==="boolean"?(value?"เปิด":"ปิด"):({warning:"เตือน",block:"ไม่อนุญาต",allow:"อนุญาต"}[value]||String(value??"—"));
+  function AuditList({events}) {
+    return events.length?h("ul",null,events.map((event,index)=>{
+      let data={};try{data=typeof event.payload==="string"?JSON.parse(event.payload):event.payload||{};}catch{}
+      const changed=Object.keys(data.after||{}).filter(key=>key in ruleLabels&&data.before?.[key]!==data.after[key]);
+      return h("li",{key:event.id||index},h("strong",null,auditLabels[event.action]||"อัปเดตรายการ"),note(bangkokTime(event.created_at)+" · "+(event.actor_name||"#"+event.actor)),
+        data.reason&&note("เหตุผล: "+data.reason),data.effective_at&&note("เวลามีผล "+bangkokTime(data.effective_at)),
+        data.counts&&note("สำเร็จ "+(data.counts.applied||0)+" · ไม่สำเร็จ "+((data.counts.blocked||0)+(data.counts.failed||0)+(data.counts.unknown||0))),
+        changed.length>0&&h("ul",null,changed.map(key=>h("li",{key},ruleLabels[key]+": "+auditValue(data.before?.[key])+" → "+auditValue(data.after[key])))));
+    })):note("ยังไม่มีประวัติการดำเนินการ");
+  }
+  function bangkokTime(epoch) {
+    return Number(epoch)>0 ? new Intl.DateTimeFormat("th-TH",{dateStyle:"medium",timeStyle:"short",timeZone:"Asia/Bangkok",hourCycle:"h23"}).format(new Date(Number(epoch)*1000)) + " (GMT+7)" : "—";
+  }
+  function PriceSourcePreview({jobId,item,api,run,busy}) {
+    const [source,setSource]=state(null);
+    return h("div",null,btn(source?"ปิดต้นฉบับ":"ดูต้นฉบับ",()=>source?setSource(null):run(async()=>setSource(await api("ai/price-jobs/"+jobId+"/source/"+item.source.page))),false,busy),
+      source&&box("paper",source.image?h("img",{src:source.image,alt:"หน้าต้นฉบับ"}):h("table",null,h("caption",null,source.sheet),h("tbody",null,Object.entries(source.cells||{}).map(([number,cells])=>h("tr",{key:number},h("th",{scope:"row"},number),cells.map((value,index)=>h("td",{key:index,className:Number(number)===item.source.line&&index+1===item.source.col?"ai-hit":""},value))))))));
+  }
+  function PriceTimeline({item,api,run,busy}) {
+    const [data,setData]=state(null);
+    return h("div",null,btn(data?"ปิดลำดับเวลา":"ดูรายการราคาตามลำดับเวลา",()=>data?setData(null):run(async()=>setData(await api("ai/products/"+item.product_id+"/price-timeline"))),false,busy),
+      data&&h("div",null,note("ปัจจุบัน: ราคาปกติ "+money(data.current.regular_price)+" · ราคาโปร "+money(data.current.sale_price)),
+        h("ul",null,data.future.map(entry=>h("li",{key:entry.job_id+entry.field},bangkokTime(entry.effective_at)+" · ราคาปกติ "+money(entry.target.regular_price)+" · ราคาโปร "+money(entry.target.sale_price)))),
+        data.events.length>0&&h("details",null,h("summary",null,"ประวัติราคาที่เปลี่ยนแล้ว"),h("ul",null,data.events.map(event=>h("li",{key:event.id},event.created_at+" UTC · "+event.field+" · "+event.old_value+" → "+event.new_value))))));
+  }
+  function PriceItems({items,jobId,api,run,busy}) {
+    return box("scroll",h("table",null,h("thead",null,h("tr",null,
+      ["สินค้า / SKU","ราคาเดิม (฿)","ราคาใหม่ (฿)","ส่วนต่างราคา (฿)","สถานะ"].map((title,index)=>h("th",{key:title,scope:"col",className:index>0&&index<4?"ai-price-number":""},title)))),
+      h("tbody",null,items.map(item=>{
+        const delta=priceDifference(item.base[item.field],item.target[item.field]);
+        return h("tr",{key:item.operation_id||item.product_id},h("td",null,h("strong",null,item.name),note(item.sku)),
+          h("td",{className:"ai-price-number"},formatMinor(priceMinor(item.base[item.field]))),h("td",{className:"ai-price-number"},formatMinor(priceMinor(item.target[item.field]))),
+          h("td",{className:"ai-price-number "+(delta>0n?"ai-price-increase":delta<0n?"ai-price-decrease":"")},formatMinor(delta,true)),
+          h("td",null,item.state?({pending:"รอดำเนินการ",applied:"ปรับราคาแล้ว",blocked:"ไม่ได้ปรับราคา",failed:"ดำเนินการไม่สำเร็จ",unknown:"ต้องตรวจผล",cancelled:"ยกเลิก",superseded:"รวมกับรายการใหม่"}[item.state]||item.state):item.warning?"ต้องยืนยันคำเตือน":"พร้อม",
+            item.sync_state&&item.sync_state!=="not_required"&&note(({pending:"รออัปเดตหน้าร้าน",accepted:"แคชรับคำขอแล้ว",failed:"อัปเดตหน้าร้านไม่สำเร็จ",unverified:"ยังไม่ยืนยันหน้าร้าน",unavailable:"ยังตรวจสถานะหน้าร้านไม่ได้"})[item.sync_state]),
+            item.warning?.percent&&note("ราคาเปลี่ยนถึงเกณฑ์ "+item.warning.percent+"%"),item.warning?.below_cost&&note("ราคาขายต่ำกว่าต้นทุน"),item.warning?.missing_cost&&note("ไม่มีข้อมูลต้นทุนที่ใช้คำนวณได้ตามกฎของร้าน"),item.warning?.source&&note(item.warning.source),item.result?.message&&note(item.result.message),
+            item.same_time_partner&&note("รวมการปรับราคาอีกประเภทจากรายการที่ตั้งไว้เวลาเดียวกัน"),
+            h("details",null,h("summary",null,"รายละเอียด"),note("ราคาขายจริงก่อน → หลัง "+money(item.selling_before)+" → "+money(item.selling_after)),
+              item.field==="regular_price"&&item.target.sale_price!==item.base.sale_price&&note("ราคาโปรถาวรที่เชื่อมโยง "+money(item.base.sale_price)+" → "+money(item.target.sale_price)),
+              item.field==="sale_price"&&item.target.regular_price!==item.base.regular_price&&note("ราคาปกติที่เชื่อมโยง "+money(item.base.regular_price)+" → "+money(item.target.regular_price)),
+              item.same_time_partner&&note("รายการเดิม "+item.same_time_partner.job_id+" · "+money(item.same_time_partner.price)),
+              item.committed_at&&note("เวลาเปลี่ยนราคาจริง "+bangkokTime(item.committed_at)),
+              item.current[item.field]!==item.base[item.field]&&note("ราคาปัจจุบัน "+money(item.current[item.field])+" · ราคาเดิม ณ เวลาที่มีผล "+money(item.base[item.field])),
+              item.source?.line>0&&note("แถวเอกสาร "+item.source.line),item.source?.remap_reason&&note("เหตุผลการจับคู่: "+item.source.remap_reason),jobId&&item.source?.page>=0&&h(PriceSourcePreview,{jobId,item,api,run,busy}),api&&h(PriceTimeline,{item,api,run,busy}),item.margin?note("ต้นทุน "+item.margin.cost+" ฿ · กำไรขั้นต้น "+item.margin.before+" → "+item.margin.after+" ฿ ("+(item.margin.before_percent??"—")+"% → "+(item.margin.after_percent??"—")+"%)"):note("ไม่มีข้อมูลต้นทุนที่ใช้คำนวณได้"))));
+      }))));
+  }
+  function PriceDetailItems({items,jobId,api,run,busy}) {
+    const [query,setQuery]=state(""),[filter,setFilter]=state(""),[page,setPage]=state(1);
+    const term=query.trim().toLowerCase();
+    const filtered=items.filter(item=>(!term||[item.name,item.sku].join(" ").toLowerCase().includes(term))&&(!filter|| (filter==="attention"?["blocked","failed","unknown"].includes(item.state)||["failed","unavailable","unverified"].includes(item.sync_state):item.state===filter)));
+    const pages=Math.max(1,Math.ceil(filtered.length/25)),shown=Math.min(page,pages);
+    return h("section",{"aria-label":"รายการสินค้า"},box("bar ai-detail-filters",field("ค้นหาสินค้าในชุด",query,value=>{setQuery(value);setPage(1);}),h("label",null,"สถานะสินค้า",options(filter,value=>{setFilter(value);setPage(1);},{"":"ทุกสถานะ",attention:"ต้องตรวจสอบ",pending:"รอดำเนินการ",applied:"ปรับราคาแล้ว",blocked:"ไม่ได้ปรับราคา",failed:"ไม่สำเร็จ",unknown:"ต้องตรวจผล",cancelled:"ยกเลิก",superseded:"ถูกแทนที่"},"สถานะสินค้า"))),
+      filtered.length?h(PriceItems,{items:filtered.slice((shown-1)*25,shown*25),jobId,api,run,busy}):note("ไม่พบสินค้าที่ตรงกับตัวกรอง"),
+      pages>1?box("bar",btn("ก่อนหน้า",()=>setPage(shown-1),false,shown<=1),"หน้า "+shown+" / "+pages+" · "+filtered.length+" รายการ",btn("ถัดไป",()=>setPage(shown+1),false,shown>=pages)):note(filtered.length+" รายการ"));
+  }
+  function PriceOperationPanel({job,kind,api,run,busy,close,done}) {
+    const scheduleRequired=kind==="reschedule"||kind==="amend";
+    const [execution,setExecution]=state(scheduleRequired?"scheduled":"immediate");
+    const scheduled=execution==="scheduled";
+    const eligible=job.items.filter(item=>scheduleRequired?item.state==="pending":kind==="rollback"?item.state==="applied":["blocked","failed","pending"].includes(item.state));
+    const oldDate=new Date(Number(job.effective_at)*1000);
+    const [selected,setSelected]=state(()=>eligible.map(item=>item.operation_id)),[reason,setReason]=state(""),[date,setDate]=state(scheduleRequired?new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Bangkok",year:"numeric",month:"2-digit",day:"2-digit"}).format(oldDate):""),[time,setTime]=state(scheduleRequired?new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Bangkok",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(oldDate):"00:00"),[plan,setPlan]=state(null),[ack,setAck]=state(false),[exclusion,setExclusion]=state(false);
+    const [changes,setChanges]=state(()=>Object.fromEntries(eligible.map(item=>{const other=item.field==="regular_price"?"sale_price":"regular_price";return [item.operation_id,{price:item.target[item.field],remove_sale:item.field==="sale_price"&&item.target[item.field]==="",linked_price:item.target[other],remove_linked_sale:other==="sale_price"&&item.target[other]===""}];})));
+    const changePrice=(id,patch)=>setChanges({...changes,[id]:{...changes[id],...patch}});
+    const operation=ref(crypto.randomUUID());const [merge,setMerge]=state(false);
+    const heading=ref(null);
+    effect(()=>heading.current?.focus(),[plan]);
+    const input=()=>({version:Number(job.version),operation_id:operation.current,items:selected,changes:kind==="amend"?changes:{},reason,execution:scheduled?"scheduled":"immediate",datetime:date+"T"+time});
+    const base="ai/price-jobs/"+job.id+"/"+kind;
+    const title={reschedule:"แก้ไขวันและเวลา",amend:"แก้ไขรายการที่ตั้งเวลาไว้",retry:"ลองดำเนินรายการที่ไม่สำเร็จใหม่",rollback:"ย้อนราคากลับ"}[kind];
+    if(plan) return box("card",h("h3",{ref:heading,tabIndex:-1},"ยืนยัน "+title),note(plan.execution==="scheduled"?"วันที่เริ่มใช้ราคาใหม่ "+bangkokTime(plan.effective_at):"ปรับราคาหลังระบบดำเนินการสำเร็จ"),h(PriceItems,{items:plan.items}),note(reason),plan.items.some(item=>item.warning)&&h("label",null,h("input",{type:"checkbox",checked:ack,onChange:e=>setAck(e.target.checked)})," ยืนยันคำเตือน"),
+      plan.excluded.length>0&&h("label",null,h("input",{type:"checkbox",checked:exclusion,onChange:e=>setExclusion(e.target.checked)})," รับทราบรายการที่ไม่รวม"),
+      plan.items.some(item=>item.same_time_partner)&&h("label",null,h("input",{type:"checkbox",checked:merge,onChange:e=>setMerge(e.target.checked)})," ยืนยันรวมราคาที่ตั้งไว้เวลาเดียวกันเป็นรายการคู่"),
+      box("bar",btn("กลับไปแก้ไข",()=>setPlan(null),false,busy),btn("ยืนยันรายการใหม่",()=>run(async()=>done(await api(base+"/confirm",{...input(),hash:plan.hash,confirmed:true,warning_ack:ack,exclude_ack:exclusion,merge_ack:merge}))),true,busy||(!ack&&plan.items.some(item=>item.warning))||(!exclusion&&plan.excluded.length>0)||(!merge&&plan.items.some(item=>item.same_time_partner)))));
+    return box("card",h("h3",{ref:heading,tabIndex:-1},title),h("p",null,"เลือกสินค้าที่ต้องการตรวจสอบ"),eligible.map(item=>{
+      const id=item.operation_id,changed=changes[id],other=item.field==="regular_price"?"sale_price":"regular_price",linked=item.base[other]!==item.target[other];
+      return h("div",{key:id},h("label",{className:"ai-operation-choice"},h("input",{type:"checkbox",disabled:kind==="reschedule",checked:selected.includes(id),onChange:e=>setSelected(e.target.checked?[...selected,id]:selected.filter(value=>value!==id))})," "+item.name+" · "+item.sku),kind==="amend"&&selected.includes(id)&&box("bar",
+        field("ราคาใหม่",changed.price,price=>changePrice(id,{price,remove_sale:false}),{inputMode:"decimal",disabled:changed.remove_sale}),
+        item.field==="sale_price"&&h("label",null,h("input",{type:"checkbox",checked:changed.remove_sale,onChange:e=>changePrice(id,{price:e.target.checked?"":item.target[item.field],remove_sale:e.target.checked})})," ลบราคาโปรถาวร"),
+        linked&&field(other==="sale_price"?"ราคาโปรที่เชื่อมโยง":"ราคาปกติที่เชื่อมโยง",changed.linked_price,linked_price=>changePrice(id,{linked_price,remove_linked_sale:false}),{inputMode:"decimal",disabled:changed.remove_linked_sale}),
+        linked&&other==="sale_price"&&h("label",null,h("input",{type:"checkbox",checked:changed.remove_linked_sale,onChange:e=>changePrice(id,{linked_price:e.target.checked?"":item.target[other],remove_linked_sale:e.target.checked})})," ลบราคาโปรที่เชื่อมโยง")));
+    }),
+      field("เหตุผล",reason,setReason),!scheduleRequired&&h(ChoiceGroup,{legend:"ราคาใหม่มีผลเมื่อใด?",name:"operation-execution",value:execution,onChange:setExecution,choices:executionChoices}),scheduled&&box("bar",field("วันที่เริ่มใช้ราคาใหม่",date,setDate,{type:"date"}),field("เวลาเริ่มใช้ราคาใหม่",time,setTime,{type:"time"}),note("เวลาประเทศไทย (GMT+7)")),
+      box("bar",btn("กลับ",close,false,busy),btn("ตรวจสอบสรุป",()=>run(async()=>{setPlan(await api(base+"/preview",input()));setAck(false);setExclusion(false);setMerge(false);}),true,busy||!selected.length||!reason.trim()||(scheduled&&!date))));
+  }
+  function PriceRules({api,busy,run}) {
+    const [rules,setRules]=state(null),[message,setMessage]=state(""),[health,setHealth]=state(null),[controls,setControls]=state(null),[history,setHistory]=state([]);
+    const loadHistory=async()=>setHistory((await api("ai/price-rules/history")).items);
+    effect(()=>{run(async()=>{setRules(await api("ai/price-rules"));setHealth(await api("ai/price-health"));setControls(await api("ai/price-controls"));await loadHistory();});},[]);
+    if(!rules)return h("p",{role:"status",className:"ai-note"},busy?"กำลังโหลดการตั้งค่า…":"ยังไม่สามารถแสดงการตั้งค่าได้");
+    const change=(name,value)=>{setRules({...rules,[name]:value});setMessage("");};
+    return box("card",h("h2",null,"กฎการปรับราคา"),field("เตือนเมื่อราคาเปลี่ยนถึง (%)",rules.warning_percent,value=>change("warning_percent",Number(value)),{type:"number",min:1,max:100}),
+      field("เวลาขั้นต่ำก่อนเริ่มงาน (วินาที)",rules.lead_seconds,value=>change("lead_seconds",Number(value)),{type:"number",min:60,max:3600}),
+      field("เวลาที่อนุญาตให้ดำเนินงานล่าช้า (วินาที)",rules.grace_seconds,value=>change("grace_seconds",Number(value)),{type:"number",min:60,max:86400}),
+      h("label",null,"ราคาขายต่ำกว่าต้นทุน",options(rules.below_cost,value=>change("below_cost",value),{warning:"เตือน",block:"ไม่อนุญาต"})),
+      h("label",null,"เมื่อข้อมูลต้นทุนไม่พร้อม",options(rules.missing_cost,value=>change("missing_cost",value),{allow:"แสดงว่าไม่มีข้อมูล",warning:"ต้องยืนยันคำเตือน",block:"ไม่อนุญาต"})),
+      h("label",null,h("input",{type:"checkbox",checked:rules.cost_basis_confirmed,onChange:e=>change("cost_basis_confirmed",e.target.checked)})," ยืนยันว่า WooCommerce COGS ใช้สกุลเงินเดียวกับราคาสินค้าและเป็นฐานก่อนภาษี"),
+      h("label",null,h("input",{type:"checkbox",checked:rules.email_notifications,onChange:e=>change("email_notifications",e.target.checked)})," ส่งการแจ้งเตือนสถานะผ่านอีเมล WordPress"),
+      health&&h("details",null,h("summary",null,"สถานะงานอัตโนมัติ"),note("งานถึงกำหนด "+health.due+" · ล่าช้าสูงสุด "+health.oldest_due_lag+" วินาที"),note("ตรวจคิวล่าสุด "+bangkokTime(health.last_scan)),note("Worker ล่าสุด "+bangkokTime(health.last_worker)),note("การแจ้งเตือนที่ต้องตรวจสอบ "+health.mail_attention+" รายการ")),
+      controls&&h("details",null,h("summary",null,"ควบคุมการรับและดำเนินงานราคา"),h("label",null,h("input",{type:"checkbox",checked:controls.accept_new,onChange:e=>setControls({...controls,accept_new:e.target.checked})})," รับรายการใหม่และอนุมัติรายการรออนุมัติ"),h("label",null,h("input",{type:"checkbox",checked:controls.execute,onChange:e=>setControls({...controls,execute:e.target.checked})})," ดำเนินรายการที่อนุมัติไว้"),note("หากพักการดำเนินงาน งานที่เกินช่วงเวลาที่อนุญาตจะต้องตรวจสอบใหม่เมื่อเปิดให้ดำเนินการอีกครั้ง"),btn("บันทึกการควบคุมงาน",()=>run(async()=>{setControls(await api("ai/price-controls",controls));setMessage("บันทึกการควบคุมงานแล้ว");await loadHistory();}),true,busy)),
+      note("กฎใหม่มีผลกับการตรวจสอบและรายการที่รอดำเนินงาน"),btn("บันทึกกฎการปรับราคา",()=>run(async()=>{setRules(await api("ai/price-rules",rules));setMessage("บันทึกกฎแล้ว");await loadHistory();}),true,busy),message&&h("p",{role:"status"},message),h("details",null,h("summary",null,"ประวัติการเปลี่ยนกฎและการควบคุมงาน"),h(AuditList,{events:history})));
+  }
+  function PriceJobManager({api,cfg,busy,run}) {
+    const [jobs,setJobs]=state(null),[detail,setDetail]=state(null),[filter,setFilter]=state(""),[query,setQuery]=state(""),[warning,setWarning]=state(false),[excluded,setExcluded]=state(false),[decision,setDecision]=state(""),[reason,setReason]=state("");
+    const [operation,setOperation]=state(""),[more,setMore]=state(false),[page,setPage]=state(1),[invalidate,setInvalidate]=state(false),[notices,setNotices]=state([]),[merge,setMerge]=state(false);
+    const [typeFilter,setTypeFilter]=state(""),[from,setFrom]=state(""),[to,setTo]=state(""),[dateField,setDateField]=state("effective"),[creator,setCreator]=state(""),[sort,setSort]=state("created_desc");
+    const heading=ref(null),decisionHeading=ref(null);
+    effect(()=>{if(detail&&!operation)heading.current?.focus();},[detail?.id,operation]);
+    effect(()=>{if(decision)decisionHeading.current?.focus();},[decision]);
+    const initial=new URLSearchParams(location.search).get("price_job");
+    const setJobLocation=id=>{const url=new URL(location.href);if(id)url.searchParams.set("price_job",id);else url.searchParams.delete("price_job");history.replaceState(null,"",url.href);};
+    const show=async(id)=>{setDetail(await api("ai/price-jobs/"+id));setJobLocation(id);setWarning(false);setExcluded(false);setMerge(false);setDecision("");setReason("");};
+    const list=async(next=1)=>{const response=await api("ai/price-jobs?"+new URLSearchParams({page:String(next),q:query,status:filter,type:typeFilter,from,to,date_field:dateField,creator,sort}));setJobs(response.items);setMore(response.more);setPage(next);setDetail(null);setJobLocation(null);setNotices((await api("ai/price-notifications")).items);};
+    effect(()=>{run(initial?()=>show(initial):list);},[]);
+    effect(()=>{
+      if(!detail||!["scheduled","processing","sync_pending"].includes(detail.state)) return;
+      const timer=setInterval(()=>run(async()=>setDetail(await api("ai/price-jobs/"+detail.id))),5000);
+      return ()=>clearInterval(timer);
+    },[detail?.id,detail?.state]);
+    const action=async(value)=>{
+      const updated=await api("ai/price-jobs/"+detail.id+"/"+value,{version:Number(detail.version),hash:detail.snapshot.hash,confirmed:true,warning_ack:warning,exclude_ack:excluded,merge_ack:merge,invalidate_ack:invalidate,reason});
+      setDetail(updated);setDecision("");setReason("");
+    };
+    if(detail&&operation) return h(PriceOperationPanel,{job:detail,kind:operation,api,run,busy,close:()=>setOperation(""),done:value=>{setDetail(value);setJobLocation(value.id);setOperation("");}});
+    if(detail) return box("card",box("bar",btn("กลับรายการ",()=>run(list),false,busy),box("grow"),btn("อัปเดต",()=>run(()=>show(detail.id)),false,busy),btn("ดาวน์โหลด CSV",()=>run(async()=>{const report=await api("ai/price-jobs/"+detail.id+"/report");const url=URL.createObjectURL(new Blob([report.csv],{type:"text/csv;charset=utf-8"}));const a=document.createElement("a");a.href=url;a.download=report.filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}),false,busy)),
+      h("h2",{ref:heading,tabIndex:-1},detail.snapshot.name||detail.id),h("strong",{role:"status"},detail.state==="scheduled"&&detail.snapshot.execution==="immediate"?priceJobStates.processing:priceJobStates[detail.state]||detail.state),
+      detail.snapshot.filename!==detail.snapshot.name&&note("ไฟล์ "+(detail.snapshot.filename||detail.snapshot.name)),detail.snapshot.business_note&&note(detail.snapshot.business_note),
+      h("p",null,modes[detail.snapshot.type]+" · "+(detail.snapshot.execution==="scheduled"?bangkokTime(detail.effective_at):"ปรับราคาทันที")),
+      h("p",null,"สร้างโดย "+detail.creator_name+(detail.approver_name?" · อนุมัติโดย "+detail.approver_name:"")),
+      h("details",null,h("summary",null,"ข้อมูลรายการและการอนุมัติ"),note("หมายเลขรายการ "+detail.id+" · เวอร์ชัน "+detail.version),note("สร้างเมื่อ "+bangkokTime(detail.created_at)),detail.approved_at&&note("อนุมัติเมื่อ "+bangkokTime(detail.approved_at)),detail.snapshot.rules&&note("เวอร์ชันกฎราคา "+detail.snapshot.rules.version)),
+      h("p",null,"รายการ "+detail.items.length+" · ปรับราคาแล้ว "+(detail.counts.applied||0)+" · รอดำเนินการ "+(detail.counts.pending||0)+" · ไม่สำเร็จ/ต้องตรวจสอบ "+((detail.counts.blocked||0)+(detail.counts.failed||0)+(detail.counts.unknown||0))+" · ไม่รวม "+(detail.snapshot.excluded.length+(detail.counts.superseded||0))),
+      detail.reason&&note(detail.reason),detail.snapshot.excluded.length>0&&h("details",null,h("summary",null,"รายการที่ไม่ถูกปรับราคา"),h("ul",null,detail.snapshot.excluded.map(row=>h("li",{key:row.index},"แถว "+(row.index+1)+" · "+({no_change:"ราคาไม่เปลี่ยน",duplicate:"รวมรายการซ้ำ",draft:"ยังไม่ได้ตรวจ",skip:"เลือกไม่รวม",excluded_by_user:"เลือกไม่รวม"}[row.reason]||row.reason))))),h(PriceDetailItems,{key:detail.id,items:detail.items,jobId:detail.id,api,run,busy}),
+      detail.sync?.state==="accepted"&&note("ระบบแคชรับคำขออัปเดตราคาแล้ว · ยังต้องตรวจราคาที่หน้าร้าน"),
+      detail.sync?.state==="not_required"&&detail.counts.applied>0&&note("ปรับราคาที่ WooCommerce แล้ว "+detail.counts.applied+" รายการ"),
+      detail.can_manage&&["failed","pending"].includes(detail.sync?.state)&&btn("ลองอัปเดตหน้าร้านใหม่",()=>run(async()=>{const response=await api("ai/price-jobs/"+detail.id+"/retry-sync",{});setDetail(response.job);if(response.errors.length)throw Error(response.errors.join(" · "));}),false,busy),
+      detail.metrics&&h("details",null,h("summary",null,"รายงานผลกระทบ"),note("เพิ่ม "+detail.metrics.projected_increased+" · ลด "+detail.metrics.projected_decreased+" · คงเดิม "+detail.metrics.projected_unchanged),note("ส่วนต่างรวมตามแผน "+formatMinor(BigInt(detail.metrics.projected_difference)*100n,true)+" ฿ · ผลที่ปรับแล้ว "+formatMinor(BigInt(detail.metrics.executed_difference)*100n,true)+" ฿"),detail.metrics.latest_commit_lag!==null&&note("เวลาล่าช้าล่าสุด "+detail.metrics.latest_commit_lag+" วินาที")),
+      detail.audit&&h("details",null,h("summary",null,"ประวัติการดำเนินการ"),h(AuditList,{events:detail.audit})),
+      detail.approval_expired&&note("กำหนดเวลาที่เสนอผ่านไปหรือใกล้ถึงเวลาเกินกว่าจะอนุมัติได้ กรุณาส่งกลับแก้ไขเพื่อเลือกวันเวลาใหม่"),
+      detail.can_manage&&detail.state==="pending_approval"&&box("bar",
+        detail.snapshot.excluded.length>0&&h("label",null,h("input",{type:"checkbox",checked:excluded,onChange:e=>setExcluded(e.target.checked)})," รับทราบรายการที่ไม่รวม"),
+        detail.items.some(item=>item.warning)&&h("label",null,h("input",{type:"checkbox",checked:warning,onChange:e=>setWarning(e.target.checked)})," รับทราบคำเตือน"),
+        detail.items.some(item=>item.same_time_partner)&&h("label",null,h("input",{type:"checkbox",checked:merge,onChange:e=>setMerge(e.target.checked)})," รวมรายการราคาอีกประเภทที่เวลาเดียวกันเป็นการปรับคู่"),
+        btn("ส่งกลับแก้ไข",()=>setDecision("changes_requested"),false,busy),btn("ปฏิเสธ",()=>setDecision("rejected"),false,busy),
+        btn("ยืนยันอนุมัติ",()=>run(()=>action("approve")),true,busy||detail.approval_expired||detail.accept_new===false||(!warning&&detail.items.some(item=>item.warning))||(!excluded&&detail.snapshot.excluded.length>0)||(!merge&&detail.items.some(item=>item.same_time_partner)))),
+      detail.can_manage&&detail.state==="scheduled"&&box("bar",btn("แก้ไขรายการ",()=>setOperation("amend"),false,busy),btn("แก้ไขวันและเวลา",()=>setOperation("reschedule"),false,busy),btn("ยกเลิกการปรับราคาล่วงหน้า",()=>{setDecision("cancel");setInvalidate(false);},false,busy)),
+      (detail.can_manage&&["completed","partial_success","sync_pending","sync_failed","needs_review","failed"].includes(detail.state))&&box("bar",
+        ["completed","partial_success","sync_pending","sync_failed","needs_review"].includes(detail.state)&&detail.items.some(item=>item.state==="applied")&&btn("ย้อนราคากลับ",()=>setOperation("rollback"),false,busy),
+        ["partial_success","failed","needs_review"].includes(detail.state)&&detail.items.some(item=>["blocked","failed","pending"].includes(item.state))&&btn("ตรวจสอบรายการเพื่อดำเนินการใหม่",()=>setOperation("retry"),false,busy)),
+      detail.can_manage&&detail.state==="needs_review"&&detail.items.some(item=>item.state==="unknown")&&btn("ตรวจผลคำสั่งเดิม",()=>setDecision("reconcile"),false,busy),
+      ["changes_requested","rejected","cancelled"].includes(detail.state)&&Number(detail.creator)===Number(cfg.userId)&&link(cfg.workspaceUrl+"&ai=import&revise=1&draft="+encodeURIComponent(detail.draft_id),"เปิดแบบร่างเพื่อแก้ไข"),
+      decision&&box("card",h("h3",{ref:decisionHeading,tabIndex:-1},decision==="cancel"?"ยืนยันการยกเลิกการปรับราคาล่วงหน้า":decision==="rejected"?"ยืนยันปฏิเสธรายการ":decision==="reconcile"?"ตรวจผลการบันทึกราคาเดิม":"ส่งกลับแก้ไข"),field("เหตุผล",reason,setReason),decision==="cancel"&&detail.downstream?.length>0&&h("label",null,h("input",{type:"checkbox",checked:invalidate,onChange:e=>setInvalidate(e.target.checked)})," รับทราบว่าจะส่งรายการที่เกี่ยวข้อง "+detail.downstream.length+" รายการไปตรวจสอบใหม่"),box("bar",btn("กลับ",()=>{setDecision("");heading.current?.focus();}),btn("ยืนยัน",()=>run(()=>action(decision)),true,busy||!reason.trim()||(decision==="cancel"&&detail.downstream?.length>0&&!invalidate)))));
+    if(jobs===null) return h("p",{className:"ai-note",role:"status"},busy?"กำลังโหลดรายการ…":"ยังไม่สามารถแสดงรายการได้");
+    const found=jobs;
+    return box("card",notices.length>0&&h("details",null,h("summary",null,"การแจ้งเตือน ("+notices.length+")"),h("ul",null,notices.map(notice=>h("li",{key:notice.id},btn((auditLabels[notice.action]||"อัปเดตรายการ")+" · "+bangkokTime(notice.created_at),()=>run(()=>show(notice.job_id)),false,busy)))),btn("อ่านทั้งหมดแล้ว",()=>run(async()=>setNotices((await api("ai/price-notifications/read",{})).items)),false,busy)),box("bar",field("ค้นหารายการ",query,setQuery,{placeholder:"ชื่อชุด / ไฟล์ / ผู้สร้าง"}),options(filter,setFilter,{"":"ทุกสถานะ",...priceJobStates},"สถานะงานปรับราคา"),box("grow"),btn("ค้นหา / รีเฟรช",()=>run(list),false,busy)),
+      h("details",null,h("summary",null,"ตัวกรองเพิ่มเติม"),box("bar",h("label",null,"ประเภทราคา",options(typeFilter,setTypeFilter,{"":"ทุกประเภท",regular:modes.regular,permanent:modes.permanent})),h("label",null,"ช่วงวันที่",options(dateField,setDateField,{effective:"เวลามีผล",processed:"เวลาประมวลผล"})),h("label",null,"เรียงรายการ",options(sort,setSort,{created_desc:"สร้างล่าสุด",created_asc:"สร้างเก่าสุด",effective_asc:"มีผลเร็วที่สุด",effective_desc:"มีผลช้าที่สุด"})),field("ตั้งแต่",from,setFrom,{type:"date"}),field("ถึง",to,setTo,{type:"date"}),cfg.canApprovePrices&&field("หมายเลขผู้สร้าง",creator,setCreator,{inputMode:"numeric"})),btn("ใช้ตัวกรอง",()=>run(list),false,busy)),
+      found.length>0&&note("ในหน้านี้: รออนุมัติ "+found.filter(job=>job.state==="pending_approval").length+" · ตั้งเวลาไว้ "+found.filter(job=>job.state==="scheduled").length+" · ต้องตรวจสอบ "+found.filter(job=>job.state==="needs_review").length),
+      !found.length?note("ไม่พบรายการปรับราคา"):box("scroll",h("table",null,h("thead",null,h("tr",null,["รายการ","ประเภท","จำนวนสินค้า","เวลามีผล","ผู้สร้าง","สถานะ",""].map(title=>h("th",{key:title,scope:"col"},title)))),
+        h("tbody",null,found.map(job=>h("tr",{key:job.id},h("td",null,job.name||job.id),h("td",null,modes[job.type]),h("td",null,job.count),h("td",null,bangkokTime(job.effective_at)),h("td",null,job.creator_name),h("td",null,priceJobStates[job.state]||job.state),h("td",null,btn("ดูรายละเอียด",()=>run(()=>show(job.id)),false,busy))))))),box("bar",btn("ก่อนหน้า",()=>run(()=>list(page-1)),false,busy||page<=1),"หน้า "+page,btn("ถัดไป",()=>run(()=>list(page+1)),false,busy||!more)));
+  }
   function GatewayProgress({ job }) {
-    const g = job.gateway || {};
+    const direct=!job.gateway;
+    const g = job.gateway || job.progress || {stage:"direct_queued"};
     const pages = job.pages || [];
     const current = pages[job.done];
     const done = pages.filter((page) => page.state !== "pending").length;
@@ -1588,7 +1920,7 @@
       missing: ["ยังไม่พบหน้านี้ในคิว", "กดลองคิวอีกครั้งเพื่อส่งหน้านี้เข้าคิว"],
       paused: ["Gateway พักการรับงาน", "เปิดโปรแกรม Gateway แล้วกดรับงานต่อ"],
       ai_offline: ["รอ Local AI", "ตรวจสถานะ DGX Spark และ API Key ใน Gateway"],
-      structured_table: ["อ่านตาราง PDF โดยตรง", "ตรวจจับคอลัมน์ SKU และ Retail ชัดเจน กำลังจับคู่กับสินค้าบนเว็บ"],
+      structured_table: [current?.method === "price_template" ? "อ่านตารางราคาโดยตรง" : "อ่านตาราง PDF โดยตรง", "กำลังตรวจสอบคอลัมน์และจับคู่กับสินค้าบนเว็บ"],
       queued: ["รอ Gateway รับงาน", "Gateway จะดึงงานไปประมวลผลเมื่อพร้อม"],
       waiting_turn: ["รอคิวก่อนหน้า", "มี " + (g.ahead || 0) + " งานก่อนหน้ากำลังรอหรือประมวลผล"],
       claim_error: ["Gateway รับคิวไม่สำเร็จ", "ระบบจะลองเชื่อมต่อและรับงานใหม่อัตโนมัติ"],
@@ -1599,8 +1931,10 @@
       lease_expired: ["กำลังคืนงานที่ขาดการติดต่อ", "Gateway จะนำหน้านี้กลับเข้าคิวเมื่อติดต่อได้"],
       stale: ["สถานะคิวต้องตรวจสอบ", "กดลองคิวอีกครั้งเพื่อกู้คิวของงานเดิม"]
     };
+    labels.direct_queued=["รอประมวลผลเอกสาร","ไฟล์อยู่ในคิวของเว็บไซต์ ระบบจะเริ่มอ่านเมื่อ Worker พร้อม"];
+    labels.direct_analyzing=["AI กำลังวิเคราะห์","กำลังรอผลการอ่านและตรวจสอบข้อมูลของหน้าปัจจุบัน"];
     const [title, hint] = labels[stage] || labels.queued;
-    const active = ["structured_table", "claimed", "analyzing", "reporting"].includes(stage);
+    const active = ["structured_table", "claimed", "analyzing", "reporting","direct_analyzing"].includes(stage);
     const warn = ["destination_changed","offline","unpaired","ai_offline","claim_error","retry_wait","lease_expired","missing","stale"].includes(stage);
     const elapsed = active && (g.claimed_at || g.phase_at) ? g.server_time - (g.claimed_at || g.phase_at) : !active && g.queued_at ? g.server_time - g.queued_at : null;
     const issue = g.worker_issue === "auth" ? "เว็บไซต์ปฏิเสธสิทธิ์ Gateway" :
@@ -1626,7 +1960,7 @@
         ),
         h("dl", { className: "ai-progress-details" },
           h("div", null, h("dt", null, active ? (g.claimed_at ? "เวลาประมวลผล" : "เวลาสถานะนี้") : "เวลาที่รอ"), h("dd", null, elapsed === null ? "—" : gatewayDuration(elapsed))),
-          stage !== "structured_table" && h("div", null, h("dt", null, "ความพยายาม"), h("dd", null, (g.attempt || 0) + " / " + (g.max_attempts || 4))),
+          !direct&&stage !== "structured_table" && h("div", null, h("dt", null, "ความพยายาม"), h("dd", null, (g.attempt || 0) + " / " + (g.max_attempts || 4))),
           g.retry_at > g.server_time && h("div", null, h("dt", null, "ลองใหม่ใน"), h("dd", null, gatewayDuration(g.retry_at - g.server_time))),
           active && g.timeout && h("div", null, h("dt", null, "เวลารอผล AI"), h("dd", null, gatewayDuration(g.timeout))),
           g.last_seen && g.server_time && h("div", null, h("dt", null, "Gateway ติดต่อล่าสุด"), h("dd", null, gatewayDuration(Math.max(0, g.server_time - g.last_seen)) + " ที่แล้ว"))
@@ -1648,7 +1982,7 @@
         return h("li", { key: i, className: "ai-page-progress-row" + (selected ? " ai-page-progress-current" : "") },
           h("span", { className: "ai-page-index" }, i + 1),
           h("div", { className: "ai-page-progress-name" }, h("strong", null, page.name || job.name),
-            h("small", null, "หน้า " + (page.number || i + 1) + (page.state === "ok" ? " · " + (page.count || 0) + " รายการ" + (page.method === "pdf_retail" ? " · อ่านตารางโดยตรง" : "") : page.chunk_total > 1 ? " · " + (page.chunk_done || 0) + "/" + page.chunk_total + " ช่วง" : "")),
+            h("small", null, "หน้า " + (page.number || i + 1) + (page.state === "ok" ? " · " + (page.count || 0) + " รายการ" + (page.method === "pdf_retail" ? " · อ่านตารางโดยตรง" : "") : !direct&&page.chunk_total > 1 ? " · " + (page.chunk_done || 0) + "/" + page.chunk_total + " ช่วง" : "")),
             page.error && h("small", { className: "ai-page-error" }, page.error)),
           h("span", { className: "ai-page-status ai-page-status-" + (selected ? "current" : page.state) }, label));
       })),
@@ -1660,9 +1994,14 @@
       [busy, B] = state(false),
       [error, E] = state(""),
       [job, J] = state(null),
+      [loadingDraft,setLoadingDraft]=state(()=>new URLSearchParams(location.search).has("draft")),
       lock = ref(false);
-    const settings =
-      new URLSearchParams(location.search).get("ai") === "settings";
+    const view = new URLSearchParams(location.search).get("ai");
+    const settings = view === "settings";
+    const management = view === "jobs";
+    const ruleSettings = view === "rules";
+    const deniedView=(ruleSettings&&!cfg.canApprovePrices)||(settings&&!cfg.canAdminister)||(view==="temporary"&&!cfg.canApprovePrices);
+    const legacyTemporary = view === "temporary"&&cfg.canApprovePrices!==false;
     async function run(task) {
       if (lock.current) return;
       lock.current = true;
@@ -1685,6 +2024,12 @@
       );
       return () => clearInterval(t);
     }, [job?.id, job?.state]);
+    effect(()=>{
+      const params=new URLSearchParams(location.search),draft=params.get("draft");
+      if(!draft||management||settings||ruleSettings){setLoadingDraft(false);return;}
+      run(async()=>{const current=await api("ai/imports/"+draft);J(current.state==="submitted"&&params.get("revise")==="1"?await api("ai/imports/"+draft+"/price-revise",{revision:current.revision}):current);}).finally(()=>setLoadingDraft(false));
+    },[]);
+    effect(()=>{if(!job?.id||management||settings||ruleSettings)return;const url=new URL(location.href);url.searchParams.set("draft",job.id);url.searchParams.delete("revise");history.replaceState(null,"",url.href);},[job?.id]);
     const props = {
       api,
       cfg,
@@ -1693,9 +2038,11 @@
       open: J,
       job,
       setStep,
+      legacyTemporary,
       home: () => {
         setStep(2);
         J(null);
+        const url=new URL(location.href);url.searchParams.delete("draft");url.searchParams.delete("revise");history.replaceState(null,"",url.href);
       },
     };
     return h(
@@ -1707,7 +2054,11 @@
         h("img", { src: cfg.logo, width: 142, alt: "SoundDD" }),
         h("strong", null, "Stock & Price"),
         box("grow"),
-        link(cfg.workspaceUrl, "กลับหน้าสินค้า"),
+        !cfg.priceStaffOnly && link(cfg.workspaceUrl, "กลับหน้าสินค้า"),
+        link(cfg.workspaceUrl + "&ai=jobs", "จัดการการปรับราคา"),
+        cfg.canApprovePrices&&link(cfg.workspaceUrl+"&ai=rules","ตั้งค่าการปรับราคา"),
+        legacyTemporary&&link(cfg.workspaceUrl+"&ai=import","นำเข้าราคา"),
+        management && link(cfg.workspaceUrl + "&ai=import", "นำเข้าราคาใหม่"),
         settings
           ? link(cfg.workspaceUrl + "&ai=import", "นำเข้าราคา")
           : cfg.canAdminister &&
@@ -1716,8 +2067,8 @@
       h(
         "main",
         null,
-        h("h1", null, settings ? "ตั้งค่า AI Assistant" : "นำเข้าราคาด้วย AI"),
-        !settings &&
+        h("h1", null, settings ? "ตั้งค่า AI Assistant" : management ? "จัดการการปรับราคา" : ruleSettings?"ตั้งค่าการปรับราคา":job?.mode==="temporary"?"นำเข้าโปรชั่วคราวด้วย AI":"นำเข้าราคาด้วย AI"),
+        !settings && !management && !ruleSettings &&
           box(
             "steps",
             ...["1  อัปโหลด", "2  ตรวจสอบและแก้ไข", "3  ยืนยัน"].map((t, i) =>
@@ -1738,20 +2089,21 @@
             error,
             " · ",
             link(
-              cfg.workspaceUrl + "&ai=" + (settings ? "settings" : "import"),
+              location.href,
               "โหลดใหม่",
             ),
           ),
-        settings
+        deniedView ? h("p",{role:"alert",className:"ai-error"},"คุณไม่มีสิทธิ์เปิดหน้านี้") : ruleSettings ? h(PriceRules,props) : management ? h(PriceJobManager,props) : settings
           ? h(Settings, props)
-          : !job
+          : loadingDraft ? note("กำลังเปิดแบบร่าง…") : !job
             ? h(Upload, props)
-            : job.state === "review"
+            : job.state === "submitted" ? box("card",h("h2",null,"ส่งรายการแล้ว"),link(cfg.workspaceUrl+"&ai=jobs&price_job="+encodeURIComponent(job.price_job),"ตรวจสถานะรายการ"),btn("กลับหน้างาน",props.home)) : job.state === "review"
               ? h(Review, props)
               : box(
                   "card",
                   h("h2", null, job.name),
-                  job.gateway ? h(GatewayProgress, { job }) : h(wp.element.Fragment, null,
+                  job.mode!=="temporary"&&job.price_settings?.execution==="scheduled"&&note("กำหนดราคาใหม่ให้มีผล "+bangkokTime(Date.parse(job.price_settings.date+"T"+job.price_settings.time+"+07:00")/1000)),
+                  job.state==="running" ? h(GatewayProgress, { job }) : h(wp.element.Fragment, null,
                     stages[job.state] + " · " + job.done + " / " + job.pages.length,
                     h("progress", { max: job.pages.length, value: job.done })
                   ),

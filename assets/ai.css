@@ -96,7 +96,7 @@
   font-weight: 600;
   margin: 10px 0;
 }
-.sdd-ai .ai-card :is(input:not([type="checkbox"], [type="file"]), select) {
+.sdd-ai .ai-card :is(input:not([type="checkbox"], [type="file"], [type="radio"]), select) {
   display: block;
   width: 100%;
   min-width: 0;
@@ -418,3 +418,108 @@
 }
 .ai-current-chunk { display: grid; gap: 5px; padding-top: 9px; margin-top: 5px; border-top: 1px solid #d6e1ee; }
 .ai-current-chunk progress { height: 8px; }
+.sdd-ai .ai-price-number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sdd-ai .ai-price-increase { color: #b91c1c; }
+.sdd-ai .ai-price-decrease { color: #166534; }
+.sdd-ai .ai-choice-group {
+  padding: 0;
+  border: 0;
+  margin: 20px 0 16px;
+  min-width: 0;
+}
+.sdd-ai .ai-choice-group legend {
+  color: #162f4d;
+  font-size: 15px;
+  font-weight: 700;
+  margin: 0 0 10px;
+}
+.ai-choice-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 10px;
+}
+.sdd-ai .ai-card label.ai-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid #cbd9e8;
+  border-radius: 8px;
+  background: #fff;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.sdd-ai .ai-card label.ai-choice-selected {
+  border-color: #095bda;
+  background: #f2f7ff;
+}
+.sdd-ai .ai-card label.ai-choice:hover {
+  border-color: #095bda;
+}
+.sdd-ai .ai-card .ai-choice input[type="radio"] {
+  appearance: auto;
+  accent-color: #095bda;
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  margin: 3px 0 0;
+  padding: 0;
+  box-shadow: none;
+  min-height: 18px;
+}
+.sdd-ai .ai-choice input[type="radio"]::before {
+  content: none;
+}
+.ai-choice-text {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.ai-choice-text strong {
+  font-size: 14px;
+  line-height: 1.45;
+  color: #162f4d;
+}
+.ai-choice-text small {
+  font-size: 13px;
+  line-height: 1.4;
+  color: #526b86;
+  font-weight: 400;
+}
+.sdd-ai .ai-card label.ai-choice:focus-within {
+  outline: 2px solid #145bc9;
+  outline-offset: 2px;
+}
+.ai-schedule-panel > .ai-choice-group:first-child {
+  margin-top: 0;
+}
+.ai-schedule-panel .ai-bar { align-items: end; }
+.ai-detail-filters { align-items: end; }
+.ai-schedule-panel .ai-bar label { flex: 0 1 200px; }
+.ai-schedule-panel .ai-bar .ai-note { flex: 1 1 240px; margin: 0; }
+.ai-operation-choice { font-weight: 400; }
+@media (max-width: 600px) {
+  .ai-choice-grid { grid-template-columns: minmax(0, 1fr); }
+  .ai-schedule-panel .ai-bar label { flex: 1 1 100%; min-width: 0; }
+}
+.sdd-ai :is(button, a, input, select, summary, [tabindex]):focus-visible {
+  outline: 2px solid #145bc9;
+  outline-offset: 3px;
+}
+.sdd-ai details > summary {
+  min-height: 28px;
+  padding-block: 3px;
+  box-sizing: border-box;
+}
+.sdd-ai .ai-scroll td:first-child,
+.sdd-ai .ai-scroll td:last-child {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 12ch;
+}

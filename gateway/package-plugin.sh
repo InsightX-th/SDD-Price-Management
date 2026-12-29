@@ -14,8 +14,9 @@ cp "$root"/sdd-stock-price.php "$root"/README.md "$root"/CHANGELOG.md "$plugin/"
 cp -R "$root/assets/." "$plugin/assets/"
 cp -R "$root/includes" "$plugin/"
 cp "$dmg" "$plugin/assets/gateway/SoundDD-AI-Gateway.dmg"
-mkdir -p "$plugin/docs/releases"
-cp "$root/docs/ai-gateway-user-guide.md" "$plugin/docs/"
+mkdir -p "$plugin/docs/releases" "$plugin/docs/plans"
+cp "$root/docs/ai-gateway-user-guide.md" "$root"/docs/ai-price-import-*.md "$plugin/docs/"
+cp "$root/docs/plans/ai-price-import-production.md" "$plugin/docs/plans/"
 if [[ -f "$root/docs/releases/$version.md" ]]; then cp "$root/docs/releases/$version.md" "$plugin/docs/releases/"; fi
 (cd "$stage" && zip -q -r "$output.tmp.zip" sdd-stock-price -x '*.DS_Store')
 mv "$output.tmp.zip" "$output"

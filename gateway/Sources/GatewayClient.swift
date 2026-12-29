@@ -53,7 +53,7 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 
 struct GatewayClient {
     static let protocolVersion = 1
-    static let version = "0.8.2"
+    static let version = "0.9.0-rc.1"
     private let session: URLSession
     init() {
         let configuration = URLSessionConfiguration.ephemeral
@@ -126,8 +126,7 @@ struct GatewayClient {
         let (status, data) = try await request(root.appendingPathComponent(models ? "models" : "chat/completions"),
                                                method: models ? "GET" : "POST", body: body,
                                                headers: ["Authorization": "Bearer \(key)"], timeout: timeout, maxBytes: 2_097_152)
-        // Upstream error text may contain private information. Only send safe status codes.
-        if status != 200 { return (status, [:]) }
+        if status != 200 { return (status, Self.safeDiagnostic(data)) }
         guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw GatewayError.invalidResponse }
         if models { return (status, ["data": (result["data"] as? [[String: Any]] ?? []).compactMap { model in
             (model["id"] as? String).map { ["id": $0] }
@@ -136,6 +135,29 @@ struct GatewayClient {
               let message = choices.first?["message"] as? [String: Any],
               let content = message["content"] as? String else { throw GatewayError.invalidResponse }
         return (status, ["choices": [["message": ["content": content]]]])
+    }
+    // Only send fixed diagnostic codes. Provider messages can contain credentials or document data.
+    static func safeDiagnostic(_ data: Data) -> [String: Any] {
+        guard let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        let error = payload["error"] as? [String: Any] ?? payload
+        let code = error["code"] as? String ?? ""
+        let message = (error["message"] as? String ?? "").lowercased()
+        if ["route_not_found", "endpoint_not_found"].contains(code) ||
+            message.contains("cannot post /") || message.contains("cannot get /") {
+            return ["error": ["code": "route_not_found"]]
+        }
+        if ["model_not_found", "unknown_model", "invalid_model"].contains(code) ||
+            message.contains("model not found") || message.contains("unknown model") {
+            return ["error": ["code": "model_not_found"]]
+        }
+        if code == "image_required" || (message.contains("image_url") &&
+            ["send", "provide", "required", "requires"].contains(where: { message.contains($0) })) {
+            return ["error": ["code": "image_required"]]
+        }
+        if error["param"] as? String == "response_format" || message.contains("response_format") {
+            return ["error": ["param": "response_format"]]
+        }
+        return [:]
     }
     func models(_ base: String, key: String) async throws -> [String] {
         let (status, data) = try await inference(base, key: key, descriptor: ["operation": "models", "timeout": 15])

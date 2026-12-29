@@ -106,7 +106,7 @@ final class CachePurge {
     private static function autoFilter(array $settings,string $alias='j'): string {
         if (!$settings['dispatch_enabled'] || $settings['purge_mode']==='manual') return ' AND 1=0';
         $column=$alias===''?'source':$alias.'.source';
-        return $settings['purge_mode']==='hybrid'?" AND $column IN ('temporary_start','temporary_restore')":'';
+        return $settings['purge_mode']==='hybrid'?" AND $column IN ('temporary_start','temporary_restore','price_update')":'';
     }
 
     private static function due(string $filter,string $targetFilter=''): ?int {
@@ -535,7 +535,7 @@ final class CachePurge {
             $jobId = $statusId($g);
             $row=$rows[$jobId]??null;
             if (!$row) { continue; }
-            $manual=$currentSettings['purge_mode']==='manual'||($currentSettings['purge_mode']==='hybrid'&&!in_array($row->source??'',['temporary_start','temporary_restore'],true));
+            $manual=$currentSettings['purge_mode']==='manual'||($currentSettings['purge_mode']==='hybrid'&&!in_array($row->source??'',['temporary_start','temporary_restore','price_update'],true));
             $state = match (true) {
                 $row->status === 'needs_attention' => 'needs_attention',
                 (int)$g['pending'] === 0 => $row->status,

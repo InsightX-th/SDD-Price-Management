@@ -181,6 +181,7 @@ final class TemporarySales {
                 self::schedule($existing); return ['ok'=>true,'promotion'=>self::publicRow($existing),'operation_id'=>$op];
             }
             if ($wpdb->get_var($wpdb->prepare('SELECT operation_id FROM ' . Schema::table('operations') . ' WHERE operation_id=%s', $op))) { return API::error('operation_payload_mismatch', 'รหัสคำสั่งถูกใช้แล้ว', 409); }
+            if (class_exists(PriceUpdates::class)&&is_wp_error($guard=PriceUpdates::writeGuard($id,$op))) return $guard;
             $cache = CachePurge::settings();
             if ($cache['capture_enabled'] && ($originError=CachePurge::originError($cache))) { return $originError; }
             if ($end <= time()) { return API::error('invalid_dates', 'เวลาจบต้องยังไม่ผ่าน หากเวลาเริ่มผ่านแล้วจะเริ่มทันที', 400); }
@@ -347,10 +348,10 @@ final class TemporarySales {
         return '(^|[^a-z0-9])'.implode('[[:space:]-]*', $parts).'([^a-z0-9]|$)';
     }
 
-    public static function modelMatches(string $name): array {
+    public static function modelMatches(string $name,bool $write=true): array {
         if (!$pattern = self::modelPattern($name)) { return []; }
         global $wpdb;
-        return Catalog::matchingAccessibleProducts($wpdb->prepare('LOWER(p.post_title) REGEXP %s',$pattern),true);
+        return Catalog::matchingAccessibleProducts($wpdb->prepare('LOWER(p.post_title) REGEXP %s',$pattern),$write);
     }
 
     private static function importReview(string $batch, array $draft): array {

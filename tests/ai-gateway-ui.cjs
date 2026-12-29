@@ -4,14 +4,20 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 const source = fs.readFileSync(path.join(__dirname, "../assets/ai.js"), "utf8")
-  .replace("  window.SDDAI = function", "  globalThis.components={Settings,Upload,GatewayProgress,pdfTextRows};\n  window.SDDAI = function");
-function render(component, values, props={}) {
+  .replace("  window.SDDAI = function", "  globalThis.components={Settings,Upload,GatewayProgress,pdfTextRows,PriceItems};\n  window.SDDAI = function");
+function render(component, values, props={}, refs=[]) {
   let index = 0;
   const h = (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) });
   const context = vm.createContext({ window: {}, wp: { element: {
-    createElement: h, useState: (v) => [index < values.length ? values[index++] : v, () => {}],
-    useEffect: () => {}, useRef: (v) => ({ current: v }), Fragment: "fragment"
-  }}, Date, Intl, URL, URLSearchParams, TextEncoder });
+    createElement: h, useState: (v) => {
+      const slot = index++;
+      if (!(slot in values)) values[slot] = v;
+      return [values[slot], next => {
+        values[slot] = typeof next === "function" ? next(values[slot]) : next;
+      }];
+    },
+    useEffect: () => {}, useRef: (v) => refs[index++] ??= { current: v }, Fragment: "fragment"
+  }}, Date, Intl, URL, URLSearchParams, TextEncoder, performance });
   vm.runInContext(source, context);
   return component === "pdfTextRows" ? context.components[component](props.items) : context.components[component]({api: async () => {}, run: () => {}, busy: false, cfg: {}, ...props});
 }
@@ -19,6 +25,15 @@ const nodes = tree => !tree || typeof tree !== "object" ? [] : [tree, ...tree.ch
 const text = tree => !tree ? "" : typeof tree === "object" ? tree.children.map(text).join(" ") : String(tree);
 const settings = { enabled: true, transport: "gateway", model: "fixture", has_key: false, ocr: true };
 const state = { paired: true, online: true, ready: true, ai_online: true, name: "Test Mac", download: "/gateway.dmg", history: [] };
+test("T28 exact price table differences use amounts, including negative, zero and 15-digit values",()=>{
+  const items=[
+    ["1000","1100"],["1000","800"],["1000","1000"],["999999999999998","999999999999999"]
+  ].map(([before,after],i)=>({product_id:i+1,name:"Fixture "+i,sku:"SKU"+i,field:"regular_price",base:{regular_price:before,sale_price:""},target:{regular_price:after,sale_price:""},current:{regular_price:before},selling_before:before,selling_after:after}));
+  const tree=render("PriceItems",[],{items});
+  const numeric=nodes(tree).filter(node=>node.type==="td"&&node.props.className?.includes("ai-price-number")).map(text);
+  assert.deepEqual(numeric,["1,000.00","1,100.00","+100.00","1,000.00","800.00","−200.00","1,000.00","1,000.00","0.00","999,999,999,999,998.00","999,999,999,999,999.00","+1.00"]);
+  assert.doesNotMatch(numeric.join(" "),/%/);
+});
 test("Gateway settings hide direct API credentials and expose download and connection status", () => {
   const tree = render("Settings", [settings, state, null, false, false, "", {}, false, false]);
   assert.match(text(tree), /Test Mac/);
@@ -39,6 +54,39 @@ test("Direct mode preserves API Key field and existing OCR tests", () => {
   assert.equal(nodes(tree).filter(node => node.type === "input" && node.props.type === "password").length, 1);
   assert.match(text(tree), /Document Extraction · OCR \+ AI/);
 });
+test("Direct preview preserves the model list and diagnoses JSON without marking the model ready", async () => {
+  const values = [{ ...settings, transport: "direct", has_key: true, ocr: false }];
+  const refs = [], calls = [];
+  const api = async (path, input) => {
+    calls.push([path, input.model, input.test]);
+    if (input.test === "connection") return { ok: true, models: ["fixture", "candidate"] };
+    if (input.test === "json") return { ok: false, status: 400, message: "HTTP 400" };
+    return { ok: true, message: "ผ่าน" };
+  };
+  const view = () => render("Settings", values, { api, run: task => task() }, refs);
+  const button = label => nodes(view()).find(n => n.type === "button" && text(n) === label);
+  await button("Test Connection").props.onClick();
+  assert.doesNotMatch(text(view()), /พร้อมนำเข้าราคา/);
+  nodes(view()).find(n => n.type === "select" && n.props.value === "fixture").props.onChange({target:{value:"candidate"}});
+  assert.match(text(view()), /candidate/);
+  assert.equal(button("ทดสอบโมเดลที่เลือก").props.disabled, false);
+  await button("ทดสอบโมเดลที่เลือก").props.onClick();
+  assert.deepEqual(calls.slice(1).map(c => c[2]), ["model", "vision", "json", "json_plain", "document"]);
+  assert.ok(calls.slice(1).every(c => c[0] === "ai/test" && c[1] === "candidate"));
+  assert.match(text(view()), /ได้ JSON ถูกต้อง/);
+  assert.doesNotMatch(text(view()), /พร้อมนำเข้าราคา|ผ่านทุกขั้นตอน/);
+});
+test("Gateway readiness requires extraction and the selected input mode", () => {
+  const passed = { ok: true, message: "ผ่าน" };
+  const results = { model: passed, json: passed, ocr: passed };
+  const view = config => text(render("Settings", [config, state, null, false, false, "", results]));
+  assert.match(view(settings), /พร้อมนำเข้าราคา/);
+  assert.doesNotMatch(view({ ...settings, ocr: false }), /พร้อมนำเข้าราคา/);
+  results.document = passed;
+  assert.doesNotMatch(view({ ...settings, ocr: false }), /พร้อมนำเข้าราคา/);
+  results.vision = passed;
+  assert.match(view({ ...settings, ocr: false }), /พร้อมนำเข้าราคา/);
+});
 
 test("progress shows actual current file, page, elapsed and individual states", () => {
   const job={name:"Vendor.pdf",done:1,pages:[{name:"Vendor.pdf",number:1,state:"ok",count:2},
@@ -49,6 +97,17 @@ test("progress shows actual current file, page, elapsed and individual states", 
   assert.match(text(tree),/หน้า 2 · ลำดับ 2 จาก 3/);
   assert.match(text(tree),/1 นาที 8 วินาที/);
   assert.equal(nodes(tree).filter(n=>n.type==="li").length,3);
+});
+test("Direct progress displays actual page, current file, status and result counts without Gateway-only claims",()=>{
+  const job={name:"Thai price list.xlsx",done:1,pages:[{name:"first.csv",number:1,state:"ok",count:2},{name:"second.xlsx",number:3,state:"pending"},{name:"second.xlsx",number:4,state:"pending"}],rows:[{},{}],progress:{stage:"direct_analyzing",phase_at:100,server_time:108}};
+  const view=render("GatewayProgress",[],{job});
+  assert.match(text(view),/AI กำลังวิเคราะห์/);
+  assert.match(text(view),/second.xlsx/);
+  assert.match(text(view),/หน้า 3 · ลำดับ 2 จาก 3/);
+  assert.match(text(view),/สถานะทุกหน้า/);
+  assert.doesNotMatch(text(view),/DGX Spark|Gateway ติดต่อล่าสุด|ความพยายาม/);
+  const waiting=render("GatewayProgress",[],{job:{...job,progress:{stage:"direct_queued",server_time:100}}});
+  assert.match(text(waiting),/รอประมวลผลเอกสาร/);
 });
 test("retry countdown and actual error are distinct from processing", () => {
   const tree=render("GatewayProgress",[],{job:{name:"Price.pdf",done:0,pages:[{name:"Price.pdf",number:1,state:"pending"}],
