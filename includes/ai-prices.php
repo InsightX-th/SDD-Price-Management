@@ -8,7 +8,14 @@ final class AIPrices {
         return ['id'=>$id,'name'=>$p->get_name(),'sku'=>$p->get_sku(),'current'=>$p->get_price(),
             'base'=>TemporarySales::snapshot($p),'blocked'=>TemporarySales::openPlan($id)];
     }
-    public static function search(string $q,int $page=1):array {
+    private static function candidate(int $id):array {
+        $item=self::product($id);
+        if (!$item) return [];
+        $product=wc_get_product($id);
+        $item['variation']=$product && $product->is_type('variation')?wp_strip_all_tags(wc_get_formatted_variation($product,true,true)):'';
+        return $item;
+    }
+    public static function search(string $q,int $page=1,int $limit=40):array {
         global $wpdb;
         $q=trim(mb_substr($q,0,100));
         if ($q==='') return ['items'=>[],'more'=>false];
@@ -28,7 +35,6 @@ final class AIPrices {
             $scope=" AND p.post_author=%d AND (p.post_type<>'product_variation' OR parent.post_author=%d)";
             $scopeArgs=[get_current_user_id(),get_current_user_id()];
         }
-        $limit=40;
         $offset=(max(1,min(10000,$page))-1)*$limit;
         $sql="SELECT p.ID FROM $wpdb->posts p
               LEFT JOIN $wpdb->posts parent ON parent.ID=p.post_parent AND p.post_type='product_variation'
@@ -40,13 +46,28 @@ final class AIPrices {
         if ($wpdb->last_error) throw new \RuntimeException('ค้นหาไม่สำเร็จ กรุณาลองอีกครั้ง');
         $items=[];
         foreach(array_slice($ids,0,$limit) as $candidate){
-            $item=self::product((int)$candidate);
+            $item=self::candidate((int)$candidate);
             if (!$item) continue;
-            $product=wc_get_product((int)$candidate);
-            $item['variation']=$product && $product->is_type('variation')?wp_strip_all_tags(wc_get_formatted_variation($product,true,true)):'';
             $items[]=$item;
         }
         return ['items'=>$items,'more'=>count($ids)>$limit];
+    }
+    public static function needsConfirmation(array $row):bool {
+        return in_array($row['kind']??'',['gift','conditional','bundle'],true);
+    }
+    public static function suggestions(array $job,int $offset):array {
+        $matches=[];$models=[];
+        foreach (array_slice($job['rows'],$offset,50,true) as $index=>$row) {
+            if ($row['state']!=='draft'||!empty($row['product']['id'])||empty($row['model'])) continue;
+            $model=$row['model'];
+            if (!isset($models[$model])) {
+                $ids=TemporarySales::modelMatches($model,PriceAccess::manage());
+                $models[$model]=array_values(array_filter(array_map([self::class,'candidate'],$ids)));
+                if (!$models[$model]) $models[$model]=self::search($model,1,2)['items'];
+            }
+            $matches[$index]=$models[$model];
+        }
+        return ['matches'=>$matches,'next'=>$offset+50<count($job['rows'])?$offset+50:null];
     }
     private static function price(string $raw):string {
         $s=trim($raw);
@@ -99,11 +120,11 @@ final class AIPrices {
         }
         $regular=self::price($text('regular'));$discount=$text('discount');
         if (self::discountMismatch($regular,$price,$discount)) $warning.=' ราคากับส่วนลดไม่ตรงกัน';
-        $skip=in_array($kind,['gift','conditional','bundle'],true);
-        if (!$skip&&$kind!=='fixed') $warning.=' ตรวจเงื่อนไขและช่องทางขาย';
+        $restricted=self::needsConfirmation($data);
+        if (!$restricted&&$kind!=='fixed') $warning.=' ตรวจเงื่อนไขและช่องทางขาย';
         return compact('page','sku','model','brand','ai','price','product','kind','line','col','box','warning','method')+
-            ['origin'=>match($src['structured_method']??''){'retail_pdf'=>'pdf_table','price_template'=>'price_template',default=>'ai'},'start'=>self::date($text('start'),false),'end'=>self::date($text('end'),true),'state'=>$skip?'skip':'draft',
-             'error'=>$skip?'ของแถม โปรแบบมีเงื่อนไข หรือราคาชุด':($product?'':(count($ids)>1?'พบหลายรุ่น':'กรุณาเลือกสินค้า'))];
+            ['origin'=>match($src['structured_method']??''){'retail_pdf'=>'pdf_table','price_template'=>'price_template',default=>'ai'},'start'=>self::date($text('start'),false),'end'=>self::date($text('end'),true),'state'=>'draft',
+             'error'=>$restricted?'ตรวจว่าราคานี้ใช้ขายสินค้าที่เลือกได้โดยไม่มีเงื่อนไขเพิ่มเติม':($product?'':(count($ids)>1?'พบหลายรุ่น':'กรุณาเลือกสินค้า'))];
     }
     private static function revisions(int $id,array $base):array {
         return array_map(fn($field)=>Writer::revision($id,$field),array_combine(array_keys($base),array_keys($base)));
@@ -140,23 +161,44 @@ final class AIPrices {
     public static function edit(array &$job,int $i,array $in):void {
         $r=&$job['rows'][$i];
         if (!in_array($r['state'],['reviewed','draft','skip'],true)) throw new \RuntimeException('รายการนี้แก้ไขไม่ได้');
-        $override=in_array($r['kind'],['gift','conditional','bundle'],true);
+        $override=self::needsConfirmation($r);
+        if (($in['skip']??false)===true&&($in['skip_reason']??'')==='missing_product') {
+            if (!empty($r['product']['id'])) throw new \RuntimeException('แถวนี้จับคู่สินค้าแล้ว กรุณาตรวจสอบอีกครั้ง');
+            $r['state']='skip';$r['skip_reason']='missing_product';$r['error']='';
+            return;
+        }
+        $id=(int)($in['product']??0);
+        $old=$r['product'];
+        $selected=self::product($id);
+        $singleReview=($in['confirm_match']??false)===true&&($in['review']??false)===true;
+        if ($singleReview) {
+            $expected=$in['expected_product']??null;
+            // Candidate labels are display-only and are excluded from the price snapshot.
+            if (is_array($expected)) unset($expected['variation']);
+            if (!$selected||$expected!==$selected) {
+                throw new \RuntimeException('ข้อมูลสินค้าเปลี่ยนแล้ว กรุณาเปิดงานล่าสุดเพื่อตรวจราคาอีกครั้ง');
+            }
+        }
+        if ($override&&($in['skip']??false)===true) {
+            $r['state']='skip';$r['skip_reason']='excluded_by_user';$r['error']='';
+            return;
+        }
         if ($override) {
-            if (($in['overrideKind']??false)!==true || !self::product((int)($in['product']??0))) {
+            if (($in['overrideKind']??false)!==true || !$selected) {
                 throw new \RuntimeException('ตรวจเงื่อนไขในเอกสารและยืนยันว่าเป็นราคาขายตรงของสินค้าที่เลือกก่อน');
             }
             $r['originalKind']=$r['kind'];
             $r['kind']='fixed';
             $r['warning'].=' · ผู้ตรวจยืนยันว่าเป็นราคาขายตรงของสินค้าที่เลือก';
         }
-        $id=(int)($in['product']??0);
-        $old=$r['product'];$r['product']=self::product($id);
+        $r['product']=$selected;
+        if ($r['product']&&$r['sku']!==''&&$r['sku']!==$r['product']['sku']&&(($old['id']??0)!==$id||$singleReview)) {
+            $reason=Policy::changeReason($in['remap_reason']??'');
+            if (is_wp_error($reason)||$reason==='') throw new \RuntimeException('กรุณาระบุเหตุผลที่เลือก SKU ต่างจากเอกสาร');
+            $r['remap_reason']=$reason;
+        }
         if (($old['id']??0)!==$id) {
-            if ($r['product']&&$r['sku']!==''&&$r['sku']!==$r['product']['sku']) {
-                $reason=Policy::changeReason($in['remap_reason']??'');
-                if (is_wp_error($reason)||$reason==='') throw new \RuntimeException('กรุณาระบุเหตุผลที่เลือก SKU ต่างจากเอกสาร');
-                $r['remap_reason']=$reason;
-            }
+            if (!$r['product']||$r['sku']===$r['product']['sku']) unset($r['remap_reason']);
             $r['method']='เลือกเอง';
             unset($r['base'],$r['revisions'],$r['reviewer'],$r['reviewedAt']);
         }
@@ -177,15 +219,15 @@ final class AIPrices {
         if ($r['state']==='skip') {$r['skip_reason']='excluded_by_user';return;}
         $r['error']=self::check($job,$i);
         if ($r['error']==='ราคาไม่เปลี่ยน กรุณาข้าม') { $r['state']='skip';$r['skip_reason']='no_change';return; }
-        if ($override||empty($in['review'])||$r['error']) return;
-        if ($old!==$r['product']) {$r['error']='ข้อมูลสินค้าเปลี่ยนแล้ว กรุณาตรวจอีกครั้ง';return;}
+        if (($override&&!$singleReview)||empty($in['review'])||$r['error']) return;
+        if (!$singleReview&&$old!==$r['product']) {$r['error']='ข้อมูลสินค้าเปลี่ยนแล้ว กรุณาตรวจอีกครั้ง';return;}
         // Reduce native WooCommerce changes before binding review to field revisions.
         // Otherwise a recent legitimate product edit would be discovered only by Writer at commit.
         if (!ExternalChanges::drain([$id])||self::product($id)!==$r['product']) {$r['error']='กำลังตรวจข้อมูลราคาล่าสุด กรุณาตรวจอีกครั้ง';return;}
         global $wpdb;
         $pending=$wpdb->get_var($wpdb->prepare('SELECT id FROM '.Schema::table('external_observations').' WHERE product_id=%d AND event_id IS NULL LIMIT 1',$id));
         if ($wpdb->last_error||$pending) {$r['error']='กำลังตรวจการเปลี่ยนราคาภายนอก กรุณาลองอีกครั้ง';return;}
-        $r['state']='reviewed';$r['base']=$old['base'];$r['revisions']=self::revisions($id,$r['base']);
+        $r['state']='reviewed';$r['base']=$selected['base'];$r['revisions']=self::revisions($id,$r['base']);
         $r['reviewedAt']=time();$r['reviewer']=get_current_user_id();
         $r['duplicates']=[];
         foreach ($job['rows'] as $number=>&$other) {

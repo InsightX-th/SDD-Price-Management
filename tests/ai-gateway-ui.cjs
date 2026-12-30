@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 const source = fs.readFileSync(path.join(__dirname, "../assets/ai.js"), "utf8")
-  .replace("  window.SDDAI = function", "  globalThis.components={Settings,Upload,GatewayProgress,pdfTextRows,PriceItems};\n  window.SDDAI = function");
+  .replace("  window.SDDAI = function", "  globalThis.components={Settings,Upload,GatewayProgress,pdfTextRows,PriceItems,Review,sourceRowBox};\n  window.SDDAI = function");
 function render(component, values, props={}, refs=[]) {
   let index = 0;
   const h = (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) });
@@ -17,14 +17,41 @@ function render(component, values, props={}, refs=[]) {
       }];
     },
     useEffect: () => {}, useRef: (v) => refs[index++] ??= { current: v }, Fragment: "fragment"
-  }}, Date, Intl, URL, URLSearchParams, TextEncoder, performance });
+  }}, Date, Intl, URL, URLSearchParams, TextEncoder, performance, clearTimeout });
   vm.runInContext(source, context);
-  return component === "pdfTextRows" ? context.components[component](props.items) : context.components[component]({api: async () => {}, run: () => {}, busy: false, cfg: {}, ...props});
+  if (component === "pdfTextRows") return context.components[component](props.items,props.viewport,props.boxes);
+  if (component === "sourceRowBox") return context.components[component](props.src,props.row,props.recovered);
+  return context.components[component]({api: async () => {}, run: () => {}, busy: false, cfg: {}, ...props});
 }
 const nodes = tree => !tree || typeof tree !== "object" ? [] : [tree, ...tree.children.flatMap(nodes)];
 const text = tree => !tree ? "" : typeof tree === "object" ? tree.children.map(text).join(" ") : String(tree);
 const settings = { enabled: true, transport: "gateway", model: "fixture", has_key: false, ocr: true };
 const state = { paired: true, online: true, ready: true, ai_online: true, name: "Test Mac", download: "/gateway.dmg", history: [] };
+test("Review advances in table order, including unmatched rows, without wrapping", async () => {
+  const rows = ["A", "B", "C"].map((model, index) => ({
+    model, sku: model, state: "draft", kind: "fixed", price: "100",
+    product: index === 1 ? [] : {id:index+1, name:model, sku:model, current:"90", base:{regular_price:"90",sale_dates:"|"}}
+  }));
+  let job = {id:"fixture", mode:"temporary", rows, pages:[{state:"ok"}]};
+  const values = [], refs = [];
+  const view = () => render("Review", values, {
+    job, run: task => task(), open: result => { job = result; },
+    api: async (path, input) => {
+      const current = Number(path.split("/").pop());
+      return {...job, rows:job.rows.map((row, index) => index === current ?
+        {...row, state: input.skip ? "skip" : "reviewed", skip_reason:input.skip_reason} : row)};
+    }
+  }, refs);
+  const button = label => nodes(view()).find(n => n.type === "button" && text(n) === label);
+  const active = () => nodes(view()).find(n => n.type === "tr" && n.props["aria-current"] === "true");
+  await button("ยืนยันรายการนี้และไปต่อ").props.onClick();
+  assert.match(text(active()), /แถว 2 · B/);
+  await button("ข้าม · ไม่มีสินค้าในระบบ").props.onClick();
+  assert.equal(job.rows[1].skip_reason,"missing_product");
+  assert.match(text(active()), /แถว 3 · C/);
+  await button("ยืนยันรายการนี้").props.onClick();
+  assert.match(text(active()), /แถว 3 · C/);
+});
 test("T28 exact price table differences use amounts, including negative, zero and 15-digit values",()=>{
   const items=[
     ["1000","1100"],["1000","800"],["1000","1000"],["999999999999998","999999999999999"]
@@ -124,9 +151,24 @@ test("selectable PDF price tables preserve positional row order", () => {
     items.push({str:"4,242.00",transform:[1,0,0,12,260,500-row*20],height:12});
     items.push({str:"Speaker Model XYZ "+row,transform:[1,0,0,12,40,500-row*20],height:12});
   }
-  const result=render("pdfTextRows",[],{items});
+  const boxes=[];
+  const viewport={width:600,height:800,convertToViewportRectangle:([x,y,right,top])=>[x,800-y,right,800-top]};
+  const result=render("pdfTextRows",[],{items:items.map(item=>({...item,width:60})),viewport,boxes});
+  assert.equal(boxes.length,8);
+  assert.ok(boxes[0][1]<boxes[1][1] && boxes[0][2]>0.45);
   assert.equal(result.split("\n")[0],"Speaker Model XYZ 0  4,242.00");
   assert.equal(result.split("\n").length,8);
+});
+test("preview follows the source line and refuses ambiguous matches in older images",()=>{
+  const box=[0.1,0.2,0.8,0.03];
+  const src={image:"fixture",ocr:"SKU\r\n40151  Speaker  18,490",line_boxes:[null,box]};
+  const row={line:2,sku:"40151"};
+  assert.equal(render("sourceRowBox",[],{src,row}),box);
+  assert.equal(render("sourceRowBox",[],{src,row:{line:2,sku:"40152"}}),null);
+  const legacy={image:"fixture",ocr:src.ocr};
+  const recovered=[{text:"40151 Speaker 18,490",box}];
+  assert.equal(render("sourceRowBox",[],{src:legacy,row,recovered}),box);
+  assert.equal(render("sourceRowBox",[],{src:legacy,row,recovered:[...recovered,...recovered]}),null);
 });
 test("sparse text layer falls back to OCR",()=>{
   assert.equal(render("pdfTextRows",[],{items:[{str:"Vendor price list 2027",transform:[1,0,0,12,40,500],height:12}]}),"");

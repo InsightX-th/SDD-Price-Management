@@ -22,8 +22,8 @@ test('Staff prepares/submits price intent but has no financial mutation permissi
         await page.getByText('อ่านตารางและเลือกคอลัมน์โดยตรง (ไม่ต้องใช้ AI)',{exact:false}).click();
         await page.getByText('ยืนยันอัปโหลดไฟล์ซ้ำ',{exact:false}).click();
         await page.getByRole('button',{name:'วิเคราะห์ไฟล์ →'}).click();
-        await page.getByRole('button',{name:'✓ ตรวจแล้วและถัดไป'}).click({timeout:30000});
-        await page.getByRole('button',{name:'ตรวจสอบสรุป 1 รายการ'}).click();
+        await page.getByRole('button',{name:'ยืนยันรายการนี้',exact:true}).click({timeout:30000});
+        await page.getByRole('button',{name:'ดูสรุป 1 รายการ'}).click();
         await page.getByRole('heading',{name:'ตรวจสอบก่อนส่งอนุมัติ'}).waitFor();
         await page.getByRole('button',{name:'ส่งรายการเพื่ออนุมัติ'}).click();
         await page.waitForURL('**ai=jobs&price_job=*');await page.getByText('รออนุมัติ',{exact:true}).waitFor();

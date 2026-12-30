@@ -36,7 +36,7 @@ $p=$make();$id=$p->get_id();
 $mock=[['sku'=>$p->get_sku(),'model'=>'SM58-LC','price'=>4742,'kind'=>'fixed','regular'=>4990,'discount'=>15,'start'=>wp_date('Y-m-d\TH:i',time()-180),'end'=>wp_date('Y-m-d\TH:i',time()+8200)]];
 $row=AIPrices::row(AIClient::extract('fixture',null,'temporary')[0],[],0);
 $ok($row['product']['id']===$id&&$row['warning'],'SKU matched and discount discrepancy found');
-$ok(AIPrices::row(['model'=>'','sku'=>'missing-0123','kind'=>'gift','price'=>null],[],0)['state']==='skip','gift only skipped');
+$ok(AIPrices::row(['model'=>'','sku'=>'missing-0123','kind'=>'gift','price'=>null],[],0)['state']==='draft','gift needs explicit review');
 $ok(!AIPrices::row(['model'=>'','sku'=>'missing-0123'],[],0)['product'],'unknown SKU');
 $req=function($job,$path,$input=[]){
     $r=new WP_REST_Request('POST','/sdd/v1/ai/imports/'.$job['id'].'/'.$path);
@@ -101,7 +101,7 @@ $observeJob=null;
 $mock=[['sku'=>'missing','model'=>'','price'=>null,'kind'=>'gift']];
 AIImport::work($job['id']);
 $job=$read->invoke(null,$job['id']);
-$ok($job['state']==='review'&&count($job['rows'])===2&&$job['rows'][1]['state']==='skip','two page background worker');
+$ok($job['state']==='review'&&count($job['rows'])===2&&$job['rows'][1]['state']==='draft','two page background worker');
 $job=$req($job,'rows/0',$input);
 $job=$req($job,'confirm',$apply);
 $x=Writer::fresh($id);$x->set_regular_price('4200');$x->save();
@@ -139,6 +139,25 @@ $job=$req($job,'rows/0',['product'=>$id,'overrideKind'=>true]+$input);
 $ok($job['rows'][0]['state']==='draft'&&$job['rows'][0]['kind']==='fixed'&&$job['rows'][0]['originalKind']==='bundle','manual classification and match require separate review');
 $job=$req($job,'rows/0',$input);
 $ok($job['rows'][0]['state']==='reviewed','manually classified row can be reviewed');
+
+$job['rows']=[AIPrices::row(['model'=>'BEYOND 1P6','sku'=>'other-code','price'=>4242,'kind'=>'bundle'],[],0)];
+$job['rows'][0]['state']='skip';
+$store->invoke(null,$job,'draft',$job);
+$ok($read->invoke(null,$job['id'])['rows'][0]['state']==='draft','legacy automatic skip becomes pending');
+$candidate=AIPrices::search('#'.$id)['items'][0];
+$ok(array_key_exists('variation',$candidate),'search candidate includes a display label');
+$match=['confirm_match'=>true,'overrideKind'=>true,'remap_reason'=>'Verified model','expected_product'=>$candidate]+$input;
+$stale=$match;
+$stale['expected_product']['current']='100';
+$ok(is_wp_error($req($job,'rows/0',$stale)),'stale price cannot be reviewed');
+$job=$req($job,'rows/0',$match);
+$ok($job['rows'][0]['state']==='reviewed'&&$job['rows'][0]['originalKind']==='bundle','explicit match and review in one request');
+$job['rows']=[AIPrices::row(['model'=>'BEYOND 1P6','price'=>4242,'kind'=>'conditional'],[],0)];
+$store->invoke(null,$job,'draft',$job);
+$job=$req($job,'rows/0',['skip'=>true]);
+$ok($read->invoke(null,$job['id'])['rows'][0]['state']==='skip','user skip survives refresh');
+$job=$req($job,'rows/0',['skip'=>true,'skip_reason'=>'missing_product']);
+$ok($read->invoke(null,$job['id'])['rows'][0]['skip_reason']==='missing_product','missing product remains excluded on reload');
 
 $delete=function(array $ids){
     $request=new WP_REST_Request('POST','/sdd/v1/ai/imports/delete');

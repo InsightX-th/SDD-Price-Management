@@ -69,12 +69,12 @@ test('authenticated price import and scheduling on isolated WordPress',{skip:!co
         await page.getByText('อ่านตารางและเลือกคอลัมน์โดยตรง (ไม่ต้องใช้ AI)',{exact:false}).click();
         await page.getByText('ยืนยันอัปโหลดไฟล์ซ้ำ',{exact:false}).click();
         await page.getByRole('button',{name:'วิเคราะห์ไฟล์ →'}).click();
-        await page.getByRole('button',{name:'ตรวจสอบสรุป 0 รายการ'}).waitFor({timeout:30000});
+        await page.getByRole('button',{name:'ดูสรุป 0 รายการ'}).waitFor({timeout:30000});
         assert.equal(await page.getByRole('radio',{name:'ตั้งเวลาปรับราคาล่วงหน้า'}).isChecked(),true,'selected upload execution mode survives extraction');
         assert.equal(await page.getByLabel('วันที่เริ่มใช้ราคาใหม่').inputValue(),date,'selected upload effective date survives extraction');
-        assert.equal(await page.getByRole('button',{name:'ตรวจสอบสรุป 0 รายการ'}).isDisabled(),true);
-        await page.getByRole('button',{name:'✓ ตรวจแล้วและถัดไป'}).click({timeout:30000});
-        await page.getByRole('button',{name:'ตรวจสอบสรุป 1 รายการ'}).waitFor();
+        assert.equal(await page.getByRole('button',{name:'ดูสรุป 0 รายการ'}).isDisabled(),true);
+        await page.getByRole('button',{name:'ยืนยันรายการนี้',exact:true}).click({timeout:30000});
+        await page.getByRole('button',{name:'ดูสรุป 1 รายการ'}).waitFor();
         await page.getByText('กำลังอ่านต้นฉบับ…').waitFor({state:'hidden'});
         await auditAccessibility(page,'row review');
         await page.getByLabel('ค้นหารายการ').fill('no-product-acceptance-fixture-match');
@@ -82,7 +82,7 @@ test('authenticated price import and scheduling on isolated WordPress',{skip:!co
         await page.getByLabel('ค้นหารายการ').fill('');
         await page.getByRole('radio',{name:'ตั้งเวลาปรับราคาล่วงหน้า'}).check();
         await page.getByLabel('วันที่เริ่มใช้ราคาใหม่').fill('2020-01-01');
-        await page.getByRole('button',{name:'ตรวจสอบสรุป 1 รายการ'}).click();
+        await page.getByRole('button',{name:'ดูสรุป 1 รายการ'}).click();
         await page.getByRole('alert').waitFor();
         assert.equal(await page.getByRole('heading',{name:'ตรวจสอบก่อนยืนยัน'}).count(),0,'past date never reaches confirmation');
         await page.getByLabel('วันที่เริ่มใช้ราคาใหม่').fill(date);
@@ -97,7 +97,7 @@ test('authenticated price import and scheduling on isolated WordPress',{skip:!co
         await page.goto(workspace+'&draft='+encodeURIComponent(draftId));
         await page.getByRole('radio',{name:'ตั้งเวลาปรับราคาล่วงหน้า'}).waitFor();
         assert.equal(await page.getByLabel('วันที่เริ่มใช้ราคาใหม่').inputValue(),date);
-        await page.getByRole('button',{name:'ตรวจสอบสรุป 1 รายการ'}).click();
+        await page.getByRole('button',{name:'ดูสรุป 1 รายการ'}).click();
         await page.getByRole('heading',{name:'ตรวจสอบก่อนยืนยัน'}).waitFor();
         await auditAccessibility(page,'confirmation');
         assert.equal(await page.getByRole('heading',{name:'ตรวจสอบก่อนยืนยัน'}).evaluate(el=>document.activeElement===el),true);
@@ -116,9 +116,9 @@ test('authenticated price import and scheduling on isolated WordPress',{skip:!co
         }
         await page.setViewportSize({width:1440,height:960});
         await page.getByRole('button',{name:'กลับไปแก้ไข'}).click();
-        await page.getByRole('button',{name:'ตรวจสอบสรุป 1 รายการ'}).waitFor();
-        assert.equal(await page.getByRole('button',{name:'ตรวจสอบสรุป 1 รายการ'}).evaluate(el=>document.activeElement===el),true,'back restores focus to the review trigger');
-        await page.getByRole('button',{name:'ตรวจสอบสรุป 1 รายการ'}).click();
+        await page.getByRole('button',{name:'ดูสรุป 1 รายการ'}).waitFor();
+        assert.equal(await page.getByRole('button',{name:'ดูสรุป 1 รายการ'}).evaluate(el=>document.activeElement===el),true,'back restores focus to the review trigger');
+        await page.getByRole('button',{name:'ดูสรุป 1 รายการ'}).click();
         await page.getByRole('heading',{name:'ตรวจสอบก่อนยืนยัน'}).waitFor();
         await page.getByRole('button',{name:'กลับไปแก้ไข'}).focus();
         await page.keyboard.press('Tab');

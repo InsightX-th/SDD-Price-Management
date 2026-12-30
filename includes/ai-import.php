@@ -53,8 +53,11 @@ final class AIImport {
         if (!$worker) $sql.=$wpdb->prepare(' AND actor=%d',get_current_user_id());
         $data=json_decode((string)$wpdb->get_var($sql),true);
         if (!is_array($data)) throw new \RuntimeException('ไม่พบงานหรือหมดอายุแล้ว');
-        if (!$worker&&$slot==='draft') foreach($data['rows']??[] as $row) {
+        if (!$worker&&$slot==='draft') foreach($data['rows']??[] as $index=>$row) {
             if (!empty($row['product']['id'])&&!PriceAccess::product((int)$row['product']['id'])) throw new \RuntimeException('ขอบเขตสิทธิ์สินค้าเปลี่ยน กรุณาตรวจสอบงาน');
+            if ($data['state']==='review'&&$row['state']==='skip'&&!isset($row['skip_reason'])&&AIPrices::needsConfirmation($row)) {
+                $data['rows'][$index]['state']='draft';
+            }
         }
         return $data;
     }
@@ -118,6 +121,19 @@ final class AIImport {
         $s=AIClient::settings();
         return $s['transport']==='gateway'?AIGateway::destination():hash('sha256',$s['url'].'|'.$s['model']);
     }
+    private static function lineBoxes(string $text,mixed $input):array {
+        if (!is_string($input)||strlen($input)>120000) return [];
+        $boxes=json_decode($input,true,3);
+        if (!is_array($boxes)||!array_is_list($boxes)||count($boxes)>2000||count($boxes)!==substr_count($text,"\n")+1) return [];
+        foreach ($boxes as $i=>$box) {
+            if (!is_array($box)||!array_is_list($box)||count($box)!==4||
+                count(array_filter($box,static fn($v)=>is_int($v)||is_float($v)))!==4||
+                min($box)<0||$box[2]<=0||$box[3]<=0||$box[0]+$box[2]>1.00001||$box[1]+$box[3]>1.00001) {
+                $boxes[$i]=null;
+            }
+        }
+        return $boxes;
+    }
     private static function upload(array &$job,array $file,array $form):void {
         $path=$file['tmp_name']??'';
         if ($job['state']!=='upload'||!is_uploaded_file($path)||!empty($file['error'])||filesize($path)>20*MB_IN_BYTES) throw new \RuntimeException('อัปโหลดไม่สำเร็จ โปรดตรวจขนาดไฟล์และข้อจำกัด PHP');
@@ -142,6 +158,8 @@ final class AIImport {
                 $text=trim((string)($form['ocr']??''));
                 if (strlen($text)>60000||!mb_check_encoding($text,'UTF-8')) throw new \RuntimeException('ข้อความ OCR เกิน 60 KB หรือรูปแบบไม่ถูกต้อง');
                 $page['ocr']=$text;
+                $boxes=self::lineBoxes($text,$form['line_boxes']??null);
+                if ($boxes) $page['line_boxes']=$boxes;
                 $source=($form['ocr_source']??'')==='pdf_text'?'pdf_text':'ocr';
                 $page['text_source']=$source;
                 $job['pages'][$n]['text_source']=$source;
@@ -505,6 +523,10 @@ final class AIImport {
                 // Source access follows the current draft's product scope as well as its owner.
                 if (isset($params['page'])) self::read($id);
                 $data=self::read($id,isset($params['page'])?'page-'.(int)$params['page']:'draft');
+                if (!isset($params['page'])&&$r->get_param('suggestions')!==null) {
+                    if ($data['state']!=='review'||($data['mode']==='temporary'&&!PriceAccess::manage())) throw new \RuntimeException('กรุณาเปิดแบบร่างสำหรับตรวจสอบ');
+                    return AIPrices::suggestions($data,max(0,(int)$r->get_param('suggestions')));
+                }
                 return isset($params['page'])?$data:self::decorate($data);
             }
             return self::locked($id,static function()use($r,$id,$params,$in){
@@ -576,6 +598,7 @@ final class AIImport {
                                 $row=&$job['rows'][$index];
                                 if (!in_array($row['state'],['draft','reviewed'],true)) {unset($row);continue;}
                                 if ($action==='bulk-exclude') {$row['state']='skip';$row['skip_reason']='excluded_by_user';$row['excluded_by']=get_current_user_id();$row['excluded_at']=time();unset($row);continue;}
+                                if (AIPrices::needsConfirmation($row)) {unset($row);continue;}
                                 // Only verified, unambiguous source SKU rows may be reviewed in bulk.
                                 if (($row['method']??'')!=='SKU'||($row['product']['sku']??null)!==$row['sku']) {unset($row);continue;}
                                 $values=['product'=>$row['product']['id'],'price'=>$row['price'],'start'=>$row['start'],'end'=>$row['end'],'remove_sale'=>$row['remove_sale']??false,'review'=>true,'scheduled_review'=>($in['scheduled_review']??false)===true,'linked_sale_enabled'=>array_key_exists('linked_sale',$row),'linked_sale'=>$row['linked_sale']??''];unset($row);

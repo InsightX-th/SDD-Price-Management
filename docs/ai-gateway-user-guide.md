@@ -1,10 +1,10 @@
-# SoundDD AI Gateway — v0.9.0-rc.1
+# SoundDD AI Gateway — v0.9.0
 
 Gateway เป็นโปรแกรมสำหรับ macOS Apple Silicon (macOS 13 ขึ้นไป) เพื่อให้เว็บไซต์ที่ใช้ HTTPS ติดต่อ AI บนเครือข่ายของ Mac ผ่านคิวของ SoundDD Stock & Price เดิม
 
 ## ติดตั้งบน Local dev-sdd
 
-1. อัปเกรดปลั๊กอินจาก ZIP ของ v0.9.0-rc.1
+1. อัปเกรดปลั๊กอินจาก ZIP ของ v0.9.0
 2. เปิด Stock & Price → ตั้งค่า AI → เลือก Local AI Gateway → บันทึกการตั้งค่า
 3. กดดาวน์โหลด Gateway (.dmg) หรือเปิด DMG จากชุดทดสอบ ลาก SoundDD AI Gateway.app ไปยัง Applications
 4. กดสร้างรหัสเชื่อมต่อบนปลั๊กอิน จากนั้นกด **คัดลอกข้อมูลเชื่อมต่อ** แล้วกด **วางข้อมูลเชื่อมต่อ** บน Gateway และเชื่อมต่อเว็บไซต์ ตรวจว่า Website เป็น http://localhost:10018 สำหรับ Local

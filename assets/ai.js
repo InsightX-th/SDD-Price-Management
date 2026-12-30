@@ -70,7 +70,7 @@
     return row.state;
   }
   const validationLabels={no_change:"ไม่เปลี่ยนราคา",duplicate:"รวมรายการซ้ำ",excluded:"ไม่รวม",conflict:"ขัดแย้ง",error:"ข้อผิดพลาด",warning:"ต้องตรวจสอบคำเตือน",reviewed:"พร้อม",draft:"รอตรวจ"};
-  const exclusionLabel=reason=>({no_change:"ราคาไม่เปลี่ยน",duplicate:"รวมรายการซ้ำ",draft:"ยังไม่ได้ตรวจ",skip:"เลือกไม่รวม",excluded_by_user:"เลือกไม่รวม",excluded_by_revision:"ไม่รวมในรายการแก้ไข"}[reason]||reason);
+  const exclusionLabel=reason=>({missing_product:"ไม่มีสินค้าในระบบ",no_change:"ราคาไม่เปลี่ยน",duplicate:"รวมรายการซ้ำ",draft:"ยังไม่ได้ตรวจ",skip:"เลือกไม่รวม",excluded_by_user:"เลือกไม่รวม",excluded_by_revision:"ไม่รวมในรายการแก้ไข"}[reason]||reason);
   const field = (label, value, set, props = {}) =>
     h(
       "label",
@@ -146,6 +146,35 @@
     }
     ctx.putImageData(image, 0, 0);
   }
+  function normalizedBox(x, y, right, bottom, width, height) {
+    const left = Math.max(0, x - 3), top = Math.max(0, y - 2);
+    const w = Math.min(width, right + 3) - left, h = Math.min(height, bottom + 2) - top;
+    if (!(w > 0 && h > 0)) return null;
+    return [left / width, top / height, w / width, h / height].map(v => Math.round(v * 100000) / 100000);
+  }
+  function ocrLines(data, width, height) {
+    const lines = [];
+    for (const block of data.blocks || []) {
+      for (const paragraph of block.paragraphs || []) {
+        for (const line of paragraph.lines || []) {
+          const {x0, y0, x1, y1} = line.bbox;
+          lines.push({text:line.text.trim(), box:normalizedBox(x0,y0,x1,y1,width,height)});
+        }
+      }
+    }
+    return lines;
+  }
+  function lineKey(text) {
+    return text.toUpperCase().replace(/\s+/g, "");
+  }
+  function ocrBoxes(text, lines) {
+    const byText = new Map();
+    for (const line of lines) {
+      const key = lineKey(line.text);
+      byText.set(key, byText.has(key) ? null : line.box);
+    }
+    return text.split(/\r?\n/).map(line => byText.get(lineKey(line)) || null);
+  }
   async function readImage(worker, file) {
     const bitmap = await createImageBitmap(file);
     try {
@@ -158,7 +187,8 @@
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
       suppressRules(ctx, canvas.width, canvas.height);
-      return (await worker.recognize(canvas)).data.text.trim();
+      const {data} = await worker.recognize(canvas, {}, {text:true, blocks:true});
+      return {text:data.text.trim(), lines:ocrLines(data, canvas.width, canvas.height)};
     } finally {
       bitmap.close();
     }
@@ -480,10 +510,10 @@
   }
   // Read text at its actual PDF coordinates to preserve row order in selectable tables.
   // Keep the rendered page for visual review and fall back to OCR for image-only PDFs.
-  function pdfTextRows(items) {
+  function pdfTextRows(items, viewport, boxes) {
     const tokens = items.filter((v) => typeof v.str === "string" && v.str.trim() &&
       Array.isArray(v.transform) && Number.isFinite(v.transform[4]) && Number.isFinite(v.transform[5]))
-      .map((v) => ({ text: v.str.trim(), x: v.transform[4], y: v.transform[5], height: Math.abs(v.height || v.transform[3] || 8) }))
+      .map((v) => ({ text: v.str.trim(), x: v.transform[4], y: v.transform[5], width:v.width, height: Math.abs(v.height || v.transform[3] || 8) }))
       .sort((a, b) => b.y - a.y || a.x - b.x);
     const rows = [];
     for (const token of tokens) {
@@ -497,6 +527,15 @@
     const text = lines.join("\n");
     // Selectable text with only a title/date cannot represent a scanned price table.
     if (lines.length < 6 || numericRows < 3 || text.length < 100 || /[\uFFFD\uE000-\uF8FF]/.test(text) || new TextEncoder().encode(text).length > 60000) return "";
+    if (viewport && boxes) {
+      for (const row of rows) {
+        const left = Math.min(...row.tokens.map(t => t.x));
+        const right = Math.max(...row.tokens.map(t => t.x + t.width));
+        const height = Math.max(...row.tokens.map(t => t.height));
+        const [x0,y0,x1,y1] = viewport.convertToViewportRectangle([left,row.y-height*0.2,right,row.y+height]);
+        boxes.push(normalizedBox(Math.min(x0,x1),Math.min(y0,y1),Math.max(x0,x1),Math.max(y0,y1),viewport.width,viewport.height));
+      }
+    }
     return text;
   }
   async function* pages(file, cfg, preferText = false) {
@@ -516,13 +555,14 @@
       for (let i = 1; i <= doc.numPages; i++) {
         const page = await doc.getPage(i);
         let text = "";
-        if (preferText) {
-          try { text = pdfTextRows((await page.getTextContent()).items); } catch (_) { /* OCR fallback */ }
-        }
+        const boxes = [];
         const v = page.getViewport({ scale: 1 }),
           viewport = page.getViewport({
             scale: 2200 / Math.max(v.width, v.height),
           });
+        if (preferText) {
+          try { text = pdfTextRows((await page.getTextContent()).items, viewport, boxes); } catch (_) { /* OCR fallback */ }
+        }
         const canvas = document.createElement("canvas");
         canvas.width = viewport.width;
         canvas.height = viewport.height;
@@ -532,7 +572,7 @@
           canvas.toBlob(res, "image/jpeg", 0.96),
         );
         if (!blob) throw Error("แปลง PDF ไม่สำเร็จ");
-        yield { file: new File([blob], "page.jpg", { type: "image/jpeg" }), text };
+        yield { file: new File([blob], "page.jpg", { type: "image/jpeg" }), text, boxes };
         page.cleanup();
       }
     } finally {
@@ -650,9 +690,12 @@
               if (prepared.text) {
                 form.append("ocr", prepared.text);
                 form.append("ocr_source", "pdf_text");
+                form.append("line_boxes", JSON.stringify(prepared.boxes));
               } else {
                 worker ??= await ocrWorker(cfg);
-                form.append("ocr", await readImage(worker, part));
+                const result = await readImage(worker, part);
+                form.append("ocr", result.text);
+                form.append("line_boxes", JSON.stringify(ocrBoxes(result.text, result.lines)));
                 form.append("ocr_source", "ocr");
               }
             }
@@ -811,24 +854,43 @@
       ),
     );
   }
-  function Source({ job, r, api, busy, retry, manualMap }) {
+  function sourceRowBox(src, row, recovered) {
+    if (!src?.image || !row) return null;
+    if (row.box) return row.box;
+    const text = src.ocr?.split(/\r?\n/)[row.line - 1];
+    const sku = row.sku?.toUpperCase().replace(/[^A-Z0-9]/g, "");
+    const hasSku = line => line.toUpperCase().split(/\s+/).some(word => word.replace(/[^A-Z0-9]/g, "") === sku);
+    const verifiedLine = text && (!sku || hasSku(text));
+    if (verifiedLine && src.line_boxes?.[row.line - 1]) return src.line_boxes[row.line - 1];
+    if (!recovered) return null;
+    const exact = verifiedLine && recovered.filter(line => lineKey(line.text) === lineKey(text));
+    if (exact?.length === 1) return exact[0].box;
+    if (!sku || sku.length < 4) return null;
+    const matches = recovered.filter(line => hasSku(line.text));
+    return matches.length === 1 ? matches[0].box : null;
+  }
+  function Source({ job, r, api, busy, retry, manualMap, cfg, index }) {
     const [page, P] = state(r?.page || 0),
       [src, S] = state(null),
       [zoom, Z] = state(100),
       [error, E] = state("");
     const [skuColumn,setSkuColumn]=state(""),[priceColumn,setPriceColumn]=state(""),[nameColumn,setNameColumn]=state("0");
     const target = ref(null);
+    const paper = ref(null);
+    const [recovered, setRecovered] = state(null);
+    const cachedLines = ref(new Map());
     effect(() => {
       P(r?.page || 0);
     }, [r?.page, r?.model, r?.sku]);
     effect(() => {
       let live = true;
       S(null);
+      setRecovered(null);
       E("");
       setSkuColumn("");setPriceColumn("");setNameColumn("0");
       api("ai/imports/" + job.id + "/pages/" + page)
         .then((v) => {
-          if (live) S(v);
+          if (live) S({...v, page});
         })
         .catch((e) => {
           if (live) E(e.message);
@@ -837,14 +899,38 @@
         live = false;
       };
     }, [page]);
-    const active = page === r?.page,
+    const active = page === r?.page && page === src?.page,
       meta = job.pages[page],
-      b = active && r.box;
-    const focus = () =>
-      target.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      b = active && sourceRowBox(src, r, recovered);
+    const needsLocation = active && src.image && src.ocr && !b && !recovered && !!cfg?.aiAssets;
+    effect(() => {
+      if (!needsLocation) return;
+      let live = true;
+      const key = job.id + ":" + page;
+      async function locate() {
+        const worker = await ocrWorker(cfg);
+        try {
+          const file = await (await fetch(src.image)).blob();
+          return (await readImage(worker, file)).lines;
+        } finally {
+          await worker.terminate();
+        }
+      }
+      if (!cachedLines.current.has(key)) cachedLines.current.set(key, locate().catch(() => []));
+      cachedLines.current.get(key).then(lines => { if (live) setRecovered(lines); });
+      return () => { live = false; };
+    }, [src, needsLocation, job.id]);
+    const focus = () => {
+      const panel = paper.current, mark = target.current;
+      if (!panel || !mark) return;
+      const bounds = panel.getBoundingClientRect(), hit = mark.getBoundingClientRect();
+      panel.scrollTop += hit.top - bounds.top - (panel.clientHeight - hit.height) / 2;
+      if (hit.left < bounds.left || hit.right > bounds.right)
+        panel.scrollLeft += hit.left - bounds.left - (panel.clientWidth - hit.width) / 2;
+    };
     effect(() => {
       focus();
-    }, [src, r, zoom]);
+    }, [src, r, zoom, recovered]);
     return box(
       "card ai-source",
       box(
@@ -882,15 +968,11 @@
         h("label",null,"คอลัมน์ราคาใหม่",options(priceColumn,setPriceColumn,{"":"เลือก",...Object.fromEntries(src.header.map((name,i)=>[String(i+1),name||"คอลัมน์ "+(i+1)]))})),
         h("label",null,"คอลัมน์ชื่อสินค้า (ถ้ามี)",options(nameColumn,setNameColumn,{"0":"ไม่ระบุ",...Object.fromEntries(src.header.map((name,i)=>[String(i+1),name||"คอลัมน์ "+(i+1)]))})),
         btn("นำเข้าตามคอลัมน์ที่เลือก",()=>manualMap(page,{sku_column:Number(skuColumn),price_column:Number(priceColumn),name_column:Number(nameColumn)}),true,busy||!skuColumn||!priceColumn||skuColumn===priceColumn)),
-      !active && r && btn("กลับหน้าสินค้าที่เลือก", () => P(r.page)),
-      src?.image &&
-        note(
-          b
-            ? "กรอบราคาที่ AI ระบุ โปรดเทียบตัวเลขกับชื่อรุ่น"
-            : "ตรวจสอบราคาจากภาพเต็มหน้า",
-        ),
-      box(
-        "paper",
+      page !== r?.page && r && btn("กลับหน้าสินค้าที่เลือก", () => P(r.page)),
+      active && h("p", {className:"ai-source-caption",role:"status"},
+        "แถว " + (index + 1) + " · " + (r.model || r.sku || "") +
+        (src.image && !b ? (needsLocation ? " · กำลังหาตำแหน่งในภาพ…" : " · โปรดเทียบจากภาพเต็มหน้า") : "")),
+      h("div", {className:"ai-paper",ref:paper},
         error ||
           (!src
             ? "กำลังอ่านต้นฉบับ…"
@@ -902,6 +984,7 @@
                   b &&
                     h("mark", {
                       ref: target,
+                      "aria-label":"ตำแหน่งรายการที่กำลังตรวจ",
                       style: {
                         left: b[0] * 100 + "%",
                         top: b[1] * 100 + "%",
@@ -920,7 +1003,7 @@
                     Object.entries(src.cells).map(([n, cells]) =>
                       h(
                         "tr",
-                        { key: n },
+                        { key: n, className:active && r.line === +n ? "ai-source-row" : "" },
                         h("th", null, n),
                         cells.map((value, i) => {
                           const hit =
@@ -929,7 +1012,7 @@
                             "td",
                             {
                               key: i,
-                              ref: hit ? target : null,
+                              ref: hit || (active && r.line === +n && !r.col && !i) ? target : null,
                               className: hit ? "ai-hit" : "",
                             },
                             value,
@@ -945,16 +1028,13 @@
   const canMatch = (row) => ["draft", "reviewed", "skip"].includes(row.state);
   const restrictedKind = (row) => ["gift", "conditional", "bundle"].includes(row.kind);
   const unmatched = (row) => canMatch(row) && !row.product?.id;
-  function ProductPicker({ row, rows, index, api, busy, pick }) {
+  function ProductPicker({ row, rows, index, api, busy, pick, suggestions, loadingSuggestions, selected }) {
     const [show, toggle] = state(false),
       [q, setQuery] = state(row.model || row.sku || ""),
       [page, setPage] = state(1),
       [result, setResult] = state(null),
       [loading, setLoading] = state(false),
-      [error, setError] = state(""),
-      [verifiedPrice, setVerifiedPrice] = state(false);
-    const [remapReason,setRemapReason]=state("");
-    const needsKindConfirmation = restrictedKind(row);
+      [error, setError] = state("");
     const request = ref(0),
       searchField = ref(null);
     function update(value) {
@@ -986,24 +1066,22 @@
         if (request.current === token) setLoading(false);
       }
     }
-    if (row.product?.id && !show && !needsKindConfirmation)
-      return btn(
-        "เปลี่ยนสินค้า",
-        () => {
-          toggle(true);
-          requestAnimationFrame(() => searchField.current?.select());
-        },
-        false,
-        busy,
-      );
+    const candidates = show ? result?.items : suggestions;
+    const searchButton = btn(row.product?.id ? "เลือกสินค้าอื่น" : "ค้นหาสินค้าอื่น", () => {
+      toggle(true);
+      requestAnimationFrame(() => searchField.current?.select());
+    }, false, busy);
+    if (!show && row.product?.id) return searchButton;
     return box(
       "picker",
-      box(
-        "bar",
+      !show && h("div", { role: "status" },
+        loadingSuggestions ? "กำลังค้นหาสินค้าจากชื่อรุ่น…" :
+        candidates?.length ? "พบหลายรุ่น เลือกสินค้าที่ตรงกับเอกสาร" : "ยังไม่พบสินค้าที่ตรงกับเอกสาร"),
+      !show && searchButton,
+      show && box("bar",
         h("strong", null, "ค้นหาสินค้าใน WooCommerce"),
-        row.product?.id && !needsKindConfirmation && btn("ปิด", () => toggle(false)),
-      ),
-      box(
+        btn("ปิดการค้นหา", () => toggle(false))),
+      show && box(
         "bar",
         field("ชื่อสินค้า รุ่น SKU หรือ Product ID", q, update, {
           ref: searchField,
@@ -1024,7 +1102,7 @@
           loading || !q.trim(),
         ),
       ),
-      box(
+      show &&       box(
         "bar",
         ...[...new Set([row.model, row.sku].filter(Boolean))].map((t) =>
           h(
@@ -1041,7 +1119,7 @@
           ),
         ),
       ),
-      h(
+      show && h(
         "div",
         { role: "status" },
         error ||
@@ -1051,28 +1129,20 @@
               ? "พบ " + result.items.length + " รายการในหน้านี้"
               : "แก้คำค้นจากเอกสารแล้วกด Enter หรือค้นหา"),
       ),
-      needsKindConfirmation && result?.items.length > 0 &&
-        h("label", { className: "ai-kind-confirm" },
-          h("input", {
-            type: "checkbox", checked: verifiedPrice, disabled: busy,
-            onChange: (e) => setVerifiedPrice(e.target.checked),
-          }),
-          " ตรวจต้นฉบับแล้ว ราคาที่จะปรับเป็นราคาขายตรงของสินค้าที่เลือก ใช้ได้โดยไม่มีเงื่อนไขเพิ่มเติม"
-        ),
-      row.sku&&result?.items.some(p=>p.sku!==row.sku)&&field("เหตุผลเมื่อเลือก SKU ต่างจากเอกสาร",remapReason,setRemapReason),
-      result &&
+      candidates?.length > 0 &&
         box(
           "matches",
-          result.items.map((p) => {
+          candidates.map((p) => {
             const other = rows.findIndex(
               (v, k) =>
                 k !== index && v.product?.id === p.id && v.state !== "skip",
             );
+            const current = p.id === row.product?.id;
             const reason = p.blocked
               ? "มีโปรชั่วคราวที่ยังไม่ปิด"
               : other >= 0
                 ? "ใช้แล้วในแถว " + (other + 1)
-                : p.id === row.product?.id && !needsKindConfirmation && row.state !== "skip"
+                : current && selected
                   ? "เลือกอยู่"
                   : "";
             return h(
@@ -1080,10 +1150,11 @@
               {
                 key: p.id,
                 type: "button",
-                disabled: busy || !!reason || (needsKindConfirmation && !verifiedPrice) || (!!row.sku&&p.sku!==row.sku&&!remapReason.trim()),
+                className: current ? "ai-current-match" : "",
+                disabled: busy || !!reason,
                 onClick: () => {
                   toggle(false);
-                  pick(p, needsKindConfirmation && verifiedPrice, remapReason);
+                  pick(p);
                 },
               },
               h("strong", null, p.name),
@@ -1098,11 +1169,11 @@
                   " · " +
                   money(p.current),
               ),
-              h("b", null, reason || "เลือกสินค้านี้"),
+              h("b", null, reason || (current ? "เลือกสินค้าที่แนะนำ" : "เลือกสินค้านี้")),
             );
           }),
         ),
-      result &&
+      show && result &&
         (page > 1 || result.more) &&
         box(
           "bar",
@@ -1113,12 +1184,22 @@
     );
   }
   function Review({ job, open, run, api, busy, cfg, home, setStep }) {
-    const [i, I] = state(0),
+    const [i, I] = state(Math.max(0, job.rows.findIndex(row => row.state === "draft"))),
       [edit, D] = state(null),
       [filter, F] = state(""),
       [summary, U] = state(""),
       [progress, P] = state(""),
       [query, T] = state("");
+    const [suggestions, setSuggestions] = state({});
+    const needsSearch = row => row.state === "draft" && !row.product?.id && row.model;
+    const [loadingSuggestions, setLoadingSuggestions] = state(job.rows.some(needsSearch));
+    const [searchError, setSearchError] = state("");
+    const [verified, setVerified] = state(false);
+    const [reviewError, setReviewError] = state("");
+    const [reviewNotice, setReviewNotice] = state("");
+    const feedback = ref(null);
+    const [reason, setReason] = state(null);
+    const [choices, setChoices] = state({});
     const [execution, setExecution] = state(job.price_settings?.execution||"immediate"), [date, setDate] = state(job.price_settings?.date||""), [time, setTime] = state(job.price_settings?.time||"00:00");
     const [groupName,setGroupName]=state(job.price_settings?.group_name||""),[businessNote,setBusinessNote]=state(job.price_settings?.business_note||"");
     const [plan, setPlan] = state(null), [warningAck, setWarningAck] = state(false), [excludeAck, setExcludeAck] = state(false);
@@ -1133,15 +1214,90 @@
     const base = "ai/imports/" + job.id + "/",
       rows = job.rows,
       r = rows[i],
-      d = edit || r,
-      product = d?.product;
+      d = edit || r;
     const ready = rows.filter((v) => v.state === "reviewed"),
       saved = rows.filter((v) => v.state === "saved");
-    const editable = r && canMatch(r) && !restrictedKind(r);
+    const pending = rows.flatMap((row, index) => row.state === "draft" ? [index] : []);
+    function candidate(index) {
+      const row = rows[index];
+      const matches = suggestions[index];
+      return choices[index] || (row?.product?.id ? row.product : matches?.length === 1 ? matches[0] : null);
+    }
+    const found = pending.filter(index => candidate(index)?.id || suggestions[index]?.length);
+    const missing = pending.filter(index => !found.includes(index));
+    const product = candidate(i);
+    const selected = !!product?.id && (choices[i]?.id === product.id || r.product?.id === product.id);
+    const reviewed = selected && !choices[i] && ["reviewed", "saved"].includes(d.state);
+    const editable = r && canMatch(r);
+    const skuDiffers = !!(product?.id && d?.sku && product.sku !== d.sku);
+    const needsConfirmation = !!(d && product?.id && (restrictedKind(r) || product.id !== r.product?.id || (skuDiffers && !r.remap_reason)));
+    const remapReason = reason ?? (skuDiffers && product.id === r.product?.id && r.remap_reason
+      ? r.remap_reason
+      : "จับคู่ตามรุ่น " + (d?.model || d?.sku || "") + " · รหัสในเอกสาร " + (d?.sku || "") + " · SKU ในร้าน " + (product?.sku || "—"));
+    const canReview = editable && !!product?.id && !product.blocked &&
+      (!needsConfirmation || verified) && (!skuDiffers || !!remapReason.trim());
+    const filteredRows = rows.map((row, index) => ({
+      row, index, delta: priceDifference(baseline(row, job.mode), row.price),
+    })).filter(({row, delta}) => {
+      const matchesStatus = !filter || filter === row.state || filter === validationState(row) ||
+        (filter === "unmatched" && unmatched(row)) || (filter === "issues" && (row.error || row.warning)) ||
+        (filter === "increase" && delta > 0n) || (filter === "decrease" && delta < 0n);
+      return matchesStatus && [row.model, row.sku, row.product?.name, row.product?.sku, row.product?.id]
+        .join(" ").toLowerCase().includes(query.toLowerCase());
+    });
+    if (rowSort !== "source") filteredRows.sort((a, b) => {
+      if (a.delta === b.delta) return 0;
+      if (a.delta === null) return 1;
+      if (b.delta === null) return -1;
+      return (a.delta < b.delta ? -1 : 1) * (rowSort === "ascending" ? 1 : -1);
+    });
+    const position = filteredRows.findIndex(item => item.index === i);
+    const previous = filteredRows[position - 1]?.index;
+    const following = filteredRows[position + 1]?.index;
+    const remaining = position < 0 ? [] : filteredRows.slice(position + 1);
+    const nextPending = remaining.find(item => item.row.state === "draft");
+    const start = filteredRows.find(item => item.row.state === "draft" && found.includes(item.index));
+    const firstPending = filteredRows.find(item => item.row.state === "draft");
+    const pageSize = 25;
+    const pageCount = Math.max(1, Math.ceil(filteredRows.length / pageSize));
+    const shownPage = Math.min(rowPage, pageCount);
+    const pageRows = filteredRows.slice((shownPage - 1) * pageSize, shownPage * pageSize);
+    const rowLabel = ({row, index}) => "แถว " + (index + 1) + " · " + (row.model || row.sku || row.brand || "ไม่ระบุชื่อสินค้า");
+    const navigation = filteredRows.map(item => h("option", {key:item.index, value:item.index},
+      rowLabel(item) + " · " + states[item.row.state]));
+    if (position < 0 && r) navigation.unshift(h("option", {key:i, value:i}, rowLabel({row:r,index:i}) + " · นอกตัวกรอง"));
+    const pendingEdits = ref({});
+    effect(() => {
+      let active = true;
+      if (!rows.some(needsSearch)) {
+        setLoadingSuggestions(false);
+        return;
+      }
+      setLoadingSuggestions(true);
+      setSearchError("");
+      async function loadSuggestions() {
+        let offset = 0;
+        try {
+          while (active && offset !== null) {
+            const result = await api("ai/imports/" + job.id + "?suggestions=" + offset);
+            if (!active) return;
+            setSuggestions(previous => ({ ...previous, ...result.matches }));
+            offset = result.next;
+          }
+        } catch (error) {
+          if (active) setSearchError(error.message);
+        } finally {
+          if (active) setLoadingSuggestions(false);
+        }
+      }
+      loadSuggestions();
+      return () => { active = false; };
+    }, [job.id, rows.length]);
     const reviewCard = ref(null),confirmationHeading=ref(null),summaryTrigger=ref(null),returnFocus=ref(false);
     effect(()=>{
-      if (summary==="schedule"&&plan) {
+      if (summary==="confirm" || summary==="rollback" || (summary==="schedule"&&plan)) {
         confirmationHeading.current?.focus();
+        confirmationHeading.current?.scrollIntoView({block:"start"});
         returnFocus.current=true;
       } else if (returnFocus.current&&!summary) {
         summaryTrigger.current?.focus();
@@ -1159,19 +1315,32 @@
       }
       throw Error("AI ยังวิเคราะห์ไม่เสร็จ กรุณาลองเปิดคำแนะนำอีกครั้ง");
     }
-    function pick(p, overrideKind = false, remapReason = "") {
-      // Use the explicit product and classification for this request; the server
-      // returns a fresh draft before any price can be reviewed.
-      run(() => save({ picked: p.id, overrideKind, remapReason }));
+    function pick(p) {
+      clearTimeout(timer.current);
+      setReviewError("");
+      setReviewNotice("");
+      setChoices(previous => ({ ...previous, [i]: p }));
+      setReason(null);
+      setVerified(false);
     }
     function change(patch) {
       generation.current++;
+      setReviewError("");
+      setReviewNotice("");
+      setVerified(false);
       D({ ...d, ...patch, state: "draft", error: "" });
     }
     function move(n) {
+      setReviewError("");
+      setReviewNotice("");
       I(n);
-      D(null);
+      D(pendingEdits.current[n] || null);
+      setVerified(false);
+      setReason(null);
     }
+    effect(() => {
+      if (position >= 0) setRowPage(Math.floor(position / pageSize) + 1);
+    }, [i, position]);
     function openRow(n) {
       select(n);
       reviewCard.current?.scrollIntoView({ block: "start", behavior: "smooth" });
@@ -1179,15 +1348,15 @@
     async function save({
       review = false,
       skip = false,
+      missingProduct = false,
       next = null,
-      picked = null,
-      overrideKind = false,
-      remapReason = "",
     } = {}) {
       if (lock.current) return;
       clearTimeout(timer.current);
       lock.current = true;
       const gen = generation.current;
+      setReviewError("");
+      setReviewNotice("");
       try {
         const result = await api(base + "rows/" + i, {
           revision: job.revision,
@@ -1198,26 +1367,49 @@
           linked_sale: d.linked_sale ?? "",
           start: d.start,
           end: d.end,
-          product: picked ?? product?.id ?? 0,
-          overrideKind,
-          remap_reason:remapReason,
+          product: review ? product.id : r.product?.id ?? 0,
+          overrideKind: review && restrictedKind(r) && verified,
+          confirm_match: review && needsConfirmation,
+          expected_product: review && needsConfirmation ? product : undefined,
+          remap_reason: review && skuDiffers ? remapReason.trim() : "",
           review,
           skip,
+          skip_reason: missingProduct ? "missing_product" : undefined,
         });
         open(result);
         if (gen !== generation.current) return;
         D(null);
+        delete pendingEdits.current[i];
+        setChoices(previous => ({ ...previous, [i]: null }));
+        setVerified(false);
+        setReason(null);
+        const updated = result.rows[i];
         if (next !== null) move(next);
-        else if ((review || skip) && !result.rows[i].error) {
-          const n = result.rows.findIndex(
-            (v, k) => k > i && v.state === "draft",
-          );
-          if (n >= 0) move(n);
+        else if (review && updated.state !== "reviewed" && updated.state !== "skip") {
+          setReviewError(updated.error || "ยังตรวจรายการนี้ไม่สำเร็จ กรุณาตรวจข้อมูลอีกครั้ง");
+        } else if (review || skip) {
+          const nextRow = remaining.find(item => result.rows[item.index].state === "draft");
+          if (nextRow) {
+            move(nextRow.index);
+            reviewCard.current?.focus({preventScroll:true});
+            reviewCard.current?.scrollIntoView({ block: "start" });
+          }
+          const status = updated.state === "reviewed" ? "ตรวจแล้ว" :
+            updated.skip_reason === "missing_product" ? "ข้าม · ไม่มีสินค้าในระบบ" :
+            updated.skip_reason === "no_change" ? "ราคาเท่าเดิม จึงข้ามรายการนี้" : "พักไว้ก่อน";
+          setReviewNotice("แถว " + (i + 1) + " · " + status +
+            (nextRow ? "" : " · ไม่มีแถวรอตรวจถัดไปในรายการนี้"));
         }
+      } catch (error) {
+        setReviewError(error.message || "บันทึกรายการไม่สำเร็จ กรุณาลองอีกครั้ง");
+        setVerified(false);
       } finally {
         lock.current = false;
       }
     }
+    effect(() => {
+      if (reviewError) feedback.current?.focus();
+    }, [reviewError]);
     effect(() => {
       if (!edit) return;
       const warn = (e) => {
@@ -1225,14 +1417,17 @@
         e.returnValue = "";
       };
       window.addEventListener("beforeunload", warn);
-      timer.current = setTimeout(() => run(() => save()), 800);
+      if (!needsConfirmation && !restrictedKind(r)) timer.current = setTimeout(() => run(() => save()), 800);
       return () => {
         clearTimeout(timer.current);
         window.removeEventListener("beforeunload", warn);
       };
-    }, [edit, job.revision]);
+    }, [edit, job.revision, needsConfirmation]);
     function select(n) {
-      if (!busy && rows[n]) edit ? run(() => save({ next: n })) : move(n);
+      if (busy || !rows[n] || n === i) return;
+      if (edit && !needsConfirmation && !restrictedKind(r)) return run(() => save({ next: n }));
+      if (edit) pendingEdits.current[i] = edit;
+      move(n);
     }
     effect(() => {
       const keys = (e) => {
@@ -1250,7 +1445,7 @@
           D(null);
           return;
         }
-        if (e.target === input.current && e.key === "Enter") {
+        if (e.target === input.current && e.key === "Enter" && canReview) {
           e.preventDefault();
           run(() => save({ review: true }));
           return;
@@ -1263,12 +1458,12 @@
           return;
         if (e.key === "ArrowDown" || e.key === "ArrowUp") {
           e.preventDefault();
-          select(i + (e.key === "ArrowDown" ? 1 : -1));
+          select(e.key === "ArrowDown" ? following : previous);
         }
         if (!editable) return;
         if (e.key === "e") input.current?.focus();
         if (e.key === "s") run(() => save({ skip: true }));
-        if (e.key === "Enter") run(() => save({ review: true }));
+        if (e.key === "Enter" && canReview) run(() => save({ review: true }));
       };
       window.addEventListener("keydown", keys);
       return () => window.removeEventListener("keydown", keys);
@@ -1346,6 +1541,7 @@
       h("strong", null, modes[job.mode]),
       h("span", null, "ทั้งหมด " + rows.length),
       h("span", null, "ตรวจแล้ว " + ready.length),
+      h("span", null, "รอตรวจ " + pending.length),
       h("span", null, "ข้าม " + rows.filter((v) => v.state === "skip").length),
       h("span", null, "บันทึกแล้ว " + saved.length),
       h(
@@ -1374,7 +1570,7 @@
         "card",
         h(
           "h2",
-          null,
+          {ref:confirmationHeading, tabIndex:-1},
           summary === "result"
             ? "ผลการทำรายการ"
             : undo
@@ -1463,17 +1659,14 @@
             ),
         ),
       );
-    const oldPrice = d ? baseline(d,job.mode) : null;
+    const oldPrice = d ? baseline({ ...d, product },job.mode) : null;
     const delta = priceDifference(oldPrice,d?.price);
     const warningBaseline = priceMinor(oldPrice || product?.base?.regular_price);
     const warningDelta = priceDifference(oldPrice || product?.base?.regular_price,d?.price);
-    const filteredRows=rows.map((row,index)=>({row,index,delta:priceDifference(baseline(row,job.mode),row.price)})).filter(({row,delta})=>
-      (!filter||filter===row.state||filter===validationState(row)||(filter==="unmatched"&&unmatched(row))||(filter==="issues"&&(row.error||row.warning))||(filter==="increase"&&delta>0n)||(filter==="decrease"&&delta<0n))&&[row.model,row.sku,row.product?.name,row.product?.sku,row.product?.id].join(" ").toLowerCase().includes(query.toLowerCase()));
-    if(rowSort!=="source")filteredRows.sort((a,b)=>{if(a.delta===null)return b.delta===null?0:1;if(b.delta===null)return -1;const order=a.delta>b.delta?1:a.delta<b.delta?-1:0;return rowSort==="ascending"?order:-order;});
-    const shownPage=Math.min(rowPage,Math.max(1,Math.ceil(filteredRows.length/25)));
-    const pageRows=filteredRows.slice((shownPage-1)*25,shownPage*25);
     const selectedCount=selectedRows.length;
-    const pageSelection=[...new Set([...selectedRows,...pageRows.filter(({row})=>["draft","reviewed"].includes(row.state)).map(({index})=>index)])];
+    const selectable = row => ["draft","reviewed"].includes(row.state) && !restrictedKind(row) &&
+      row.method === "SKU" && !!row.product?.id && row.product.sku === row.sku;
+    const pageSelection=[...new Set([...selectedRows,...pageRows.filter(({row})=>selectable(row)).map(({index})=>index)])];
     async function applyBulk() {
       const updated=await api(base+bulkAction,{revision:job.revision,indices:selectedRows,confirmed:true,scheduled_review:execution==="scheduled"});open(updated);setSelectedRows([]);setBulkAction("");
     }
@@ -1484,9 +1677,26 @@
         "bar",
         counts,
         box("grow"),
-        edit ? "กำลังแก้ไข…" : "บันทึกร่างแล้ว",
+        edit ? "กำลังแก้ไข…" : Object.keys(pendingEdits.current).length ? "มีรายการที่ยังไม่ได้บันทึก" : "บันทึกร่างแล้ว",
         btn("กลับหน้างาน", home, false, busy || !!edit),
       ),
+      rows.length > 0 && box("review-next",
+        h("div", {role:"status"},
+          h("strong", null, loadingSuggestions ? "กำลังค้นหาสินค้าในร้าน…" :
+            searchError ? "ค้นหาอัตโนมัติไม่สำเร็จ กรุณาค้นหาสินค้าในแต่ละแถว" :
+            pending.length ? "พบสินค้าใกล้เคียง " + found.length + " รายการ · ยังไม่พบสินค้า " + missing.length + " รายการ" :
+            ready.length ? "ตรวจครบแล้ว เปิดสรุปเพื่อตรวจราคาก่อนยืนยัน" : "เลือกรายการในตารางเพื่อกลับมาตรวจอีกครั้ง"),
+          pending.length > 0 && note("ตรวจราคาตามลำดับในตาราง หากยังจับคู่ไม่ได้ให้กด “พักไว้ก่อน”")),
+        box("bar",
+          firstPending && btn(start ? "เริ่มตรวจรายการที่พบสินค้า" : "ตรวจรายการที่รอ",
+            () => openRow((start || firstPending).index), !ready.length, busy || loadingSuggestions),
+          btn("ดูสรุป " + ready.length + " รายการ",
+            () => job.mode === "temporary" ? U("confirm") : run(previewPriceUpdate),
+            ready.length > 0, busy || !!edit ||
+              !rows.some(v => ["reviewed", "writing"].includes(v.state)) ||
+              (job.mode!=="temporary" && execution==="scheduled" && (!date || !time)), {ref:summaryTrigger})),
+        ready.length > 0 && pending.length > 0 && note("สรุปเฉพาะรายการที่ตรวจแล้ว · ยังรอตรวจ " + pending.length + " รายการ")),
+
       job.mode !== "temporary" && box("card ai-schedule-panel",
           h("h2",null,"ตั้งค่าการปรับราคา"),
           h(ChoiceGroup,{legend:"ราคาใหม่มีผลเมื่อใด?",name:"price-execution",value:execution,onChange:setExecution,choices:executionChoices}),
@@ -1500,7 +1710,7 @@
         note("บางหน้าอ่านไม่ได้หรือไม่มีรายการ ตรวจสอบในเมนูหน้าเอกสาร"),
       box(
         "split",
-        h(Source, { job, r, api, busy: busy || !!edit, retry, manualMap:(index,mapping)=>run(async()=>open(await api(base+"manual-map",{revision:job.revision,index,...mapping}))) }),
+        h(Source, { job, r, index:i, cfg, api, busy: busy || !!edit, retry, manualMap:(index,mapping)=>run(async()=>open(await api(base+"manual-map",{revision:job.revision,index,...mapping}))) }),
         h("div", { className: "ai-card", ref: reviewCard, tabIndex:0, role:"region","aria-label":"ตรวจสอบรายการสินค้า" },
           d
             ? h(
@@ -1508,29 +1718,12 @@
                 null,
                 box(
                   "bar",
-                  btn("←", () => select(i - 1), false, busy || !i,{"aria-label":"รายการก่อนหน้า"}),
-                  options(
-                    i,
-                    (n) => select(+n),
-                    rows.map(
-                      (v, k) =>
-                        k +
-                        1 +
-                        " · " +
-                        (v.model || v.sku) +
-                        " · " +
-                        states[v.state],
-                    ), "เลือกรายการในเอกสาร"
-                  ),
-                  btn(
-                    "→",
-                    () => select(i + 1),
-                    false,
-                    busy || i >= rows.length - 1,
-                    {"aria-label":"รายการถัดไป"},
-                  ),
+                  btn("←", () => select(previous), false, busy || previous === undefined,{"aria-label":"รายการก่อนหน้า"}),
+                  h("select", {value:i, disabled:busy, "aria-label":"เลือกรายการในเอกสาร",
+                    onChange:e=>select(+e.target.value)}, navigation),
+                  btn("→", () => select(following), false, busy || following === undefined,{"aria-label":"รายการถัดไป"}),
                 ),
-                h("h2", null, [d.brand, d.model].join(" ") || d.sku),
+                h("h2", null, rowLabel({row:d,index:i})),
                 note(
                   "รหัสในเอกสาร " +
                     (d.sku || "—") +
@@ -1542,23 +1735,27 @@
                       bundle: "ราคาชุด",
                     }[d.kind] || "ตรวจประเภทโปร") + (d.originalKind ? " · ผู้ตรวจแก้ประเภทโปรแล้ว" : ""),
                 ),
-                h(
-                  "strong",
-                  null,
-                  product?.id
-                    ? product.name +
-                        " · " +
-                        product.sku +
-                        " (#" +
-                        product.id +
-                        ")"
-                    : "ยังไม่ได้จับคู่สินค้า",
-                ),
-                note(product?.id && "จับคู่จาก " + d.method),
+                product?.id && h("div", {
+                  className: "ai-current-product" + (selected ? " ai-product-selected" : ""),
+                  role: "group", "aria-label": "สินค้าในร้านสำหรับแถวนี้",
+                },
+                  box("bar",
+                    h("strong", null, selected ? "สินค้าที่เลือก" : "สินค้าที่ระบบแนะนำ"),
+                    h("span", {className:"ai-product-status"},
+                      reviewed ? states[d.state] : selected ? "รอตรวจราคา" : "ยังไม่ได้ยืนยันการจับคู่")),
+                  h("strong", {className:"ai-product-title"}, product.name),
+                  product.variation && h("div", {className:"ai-product-variant"}, product.variation),
+                  box("bar ai-product-ids",
+                    h("span", null, "SKU ", h("strong", null, product.sku || "—")),
+                    h("span", null, "Product ID ", h("strong", null, "#" + product.id))),
+                  skuDiffers && note("SKU ต่างจากรหัสในเอกสาร โปรดเทียบรุ่นและรายละเอียดก่อนยืนยัน")),
                 canMatch(r) &&
                   h(ProductPicker, {
                     key: i,
-                    row: d,
+                    row: { ...d, product },
+                    selected,
+                    suggestions: suggestions[i],
+                    loadingSuggestions,
                     rows,
                     index: i,
                     api,
@@ -1607,7 +1804,7 @@
                 box(
                   "bar",
                   d.price !== d.ai && "แก้ไขจากค่า AI",
-                  editable &&
+                  editable && d.price !== d.ai &&
                     btn(
                       "คืนค่า AI",
                       () => change({ price: d.ai }),
@@ -1651,7 +1848,7 @@
                     "เวลา " +
                       cfg.timezone +
                       " · หากเวลาเริ่มผ่านแล้วจะเริ่มหลังยืนยัน · หลังจบประมาณ " +
-                      after(d),
+                      after({ ...d, product }),
                   ),
                 job.mode === "permanent" &&
                   note(execution==="scheduled"?"ราคาโปรถาวรมีผลตามวันที่และเวลาที่อนุมัติ โดยไม่มีวันสิ้นสุด":"ราคาโปรถาวรมีผลหลังยืนยันและระบบบันทึกสำเร็จ โดยไม่มีวันสิ้นสุด"),
@@ -1663,34 +1860,33 @@
                       ((job.mode==="temporary"?cfg.warningPercent:cfg.priceWarningPercent)||50) +
                       "% โปรดตรวจอีกครั้ง",
                   ),
-                note(d.warning),
-                job.mode!=="temporary"&&editable&&product?.id&&(d.warning||d.error||warningDelta!==null)&&h("details",null,h("summary",null,"คำแนะนำสำหรับการตรวจสอบราคา"),
+                d.warning && h("details", {className:"ai-review-note"},
+                  h("summary", null, "ข้อสังเกตจากเอกสาร"), note(d.warning)),
+                job.mode!=="temporary"&&editable&&r.product?.id&&!needsConfirmation&&(d.warning||d.error||warningDelta!==null)&&h("details",null,h("summary",null,"คำแนะนำสำหรับการตรวจสอบราคา"),
                   btn("ขอคำแนะนำจาก AI",()=>run(recommend),false,busy||!!edit),recommendation&&h("div",null,note(recommendation.reason),recommendation.action==="keep_current"&&btn("ใช้ราคาปัจจุบันในแบบร่าง",()=>change({price:product.base[job.mode==="regular"?"regular_price":"sale_price"],remove_sale:job.mode==="permanent"&&!product.base.sale_price}),false,busy),note("การเลือกคำแนะนำจะเปลี่ยนเฉพาะแบบร่าง และต้องตรวจสอบใหม่"))),
-                product?.blocked && note("พบโปรชั่วคราวที่ยังไม่ปิด"),
-                d.error && h("p", { className: "ai-error" }, d.error),
-                editable &&
-                  box(
-                    "bar",
-                    btn(
-                      "ข้าม",
-                      () => run(() => save({ skip: true })),
-                      false,
-                      busy,
-                    ),
-                    btn(
-                      "บันทึกร่าง",
-                      () => run(() => save()),
-                      false,
-                      busy || !edit,
-                    ),
-                    btn(
-                      "✓ ตรวจแล้วและถัดไป",
-                      () => run(() => save({ review: true })),
-                      true,
-                      busy || !product?.id,
-                    ),
-                  ),
-                note("เมื่อโฟกัสในแผงรายการ: Enter ตรวจแล้ว · E แก้ราคา · S ข้าม · Esc ยกเลิกการพิมพ์"),
+                product?.blocked && note("พบโปรชั่วคราวที่ยังไม่ปิด กรุณาพักรายการนี้"),
+                !reviewError && d.error && !restrictedKind(r) && (!product?.id || r.product?.id === product.id) &&
+                  h("p", { className: "ai-error" }, d.error),
+                editable && needsConfirmation && box("review-confirm",
+                  h("label", {className:"ai-kind-confirm"},
+                    h("input", {type:"checkbox", checked:verified, disabled:busy,
+                      onChange:e=>setVerified(e.target.checked)}),
+                    " ยืนยันว่าเป็นสินค้าเดียวกัน และราคา " + money(d.price) +
+                    " ใช้ขายสินค้านี้ได้โดยไม่มีเงื่อนไขเพิ่มเติม"),
+                  skuDiffers && h("details", null,
+                    h("summary", null, "เหตุผลที่ SKU ต่างกัน · แก้ไขได้"),
+                    field("เหตุผลเมื่อเลือก SKU ต่างจากเอกสาร", remapReason, setReason, {maxLength:300,readOnly:busy})),
+                  skuDiffers && !remapReason.trim() && note("กรุณาระบุเหตุผลที่เลือก SKU ต่างจากเอกสาร")),
+                reviewError && h("div", {ref: feedback, tabIndex: -1, role: "alert", className: "ai-error"},
+                  reviewError, " · ", link(location.href, "โหลดงานล่าสุด")),
+                reviewNotice && h("p", {role:"status",className:"ai-ok"}, reviewNotice),
+                editable && nextPending && note("รอตรวจถัดไป · " + rowLabel(nextPending)),
+                editable && position < 0 && note("แถวนี้อยู่นอกตัวกรอง เลือกแถวในตารางเพื่อทำต่อ"),
+                editable && box("bar ai-review-actions",
+                  btn(busy && lock.current ? "กำลังบันทึกรายการ…" : nextPending ? "ยืนยันรายการนี้และไปต่อ" : "ยืนยันรายการนี้", () => run(() => save({ review: true })), true, busy || !canReview),
+                  !selected && btn("ข้าม · ไม่มีสินค้าในระบบ", () => run(() => save({skip:true, missingProduct:true})), false, busy || r.skip_reason === "missing_product"),
+                  btn("พักไว้ก่อน", () => run(() => save({ skip: true })), false, busy)),
+                !product?.id && editable && note("ค้นหาด้วยชื่อรุ่นหรือ SKU ในร้าน หากยังไม่แน่ใจให้พักไว้ก่อน"),
               )
             : "ไม่พบสินค้า ลองอ่านหน้าที่มีปัญหาใหม่",
         ),
@@ -1716,21 +1912,13 @@
                 !!edit ||
                 !rows.some((v) => ["saved", "undoing"].includes(v.state)),
             ),
-          btn(
-            "ตรวจสอบสรุป " + ready.length + " รายการ",
-            () => job.mode === "temporary" ? U("confirm") : run(previewPriceUpdate),
-            true,
-            busy ||
-              !!edit ||
-              !rows.some((v) => ["reviewed", "writing"].includes(v.state)) || (job.mode!=="temporary"&&execution==="scheduled"&&(!date||!time)),{ref:summaryTrigger},
-          ),
         ),
         execution==="scheduled"&&note("ราคาเดิมในตารางนี้คือราคาปัจจุบัน · ตรวจสอบสรุปเพื่อดูราคาตามลำดับเวลาที่มีผล"),
-        box("bar",btn("เลือกแถวบนหน้านี้",()=>setSelectedRows(pageSelection),false,busy||pageSelection.length>50),btn("ล้างการเลือก",()=>setSelectedRows([]),false,busy||!selectedCount),"เลือก "+selectedCount+" / 50 แถว",btn("ตรวจสอบแถวที่เลือก",()=>setBulkAction("bulk-review"),false,busy||!!edit||!selectedCount),btn("ไม่รวมแถวที่เลือก",()=>setBulkAction("bulk-exclude"),false,busy||!!edit||!selectedCount)),
+        (pageSelection.length > 0 || selectedCount > 0) && box("bar",btn("เลือกแถวบนหน้านี้",()=>setSelectedRows(pageSelection),false,busy||pageSelection.length>50),btn("ล้างการเลือก",()=>setSelectedRows([]),false,busy||!selectedCount),"เลือก "+selectedCount+" / 50 แถว",btn("ตรวจสอบแถวที่เลือก",()=>setBulkAction("bulk-review"),false,busy||!!edit||!selectedCount),btn("ไม่รวมแถวที่เลือก",()=>setBulkAction("bulk-exclude"),false,busy||!!edit||!selectedCount)),
         bulkAction&&box("card",h("p",null,bulkAction==="bulk-review"?"ยืนยันว่าได้ตรวจต้นฉบับและราคาของแถวที่เลือก "+selectedCount+" แถวแล้ว ระบบจะตรวจเฉพาะ SKU ที่จับคู่ชัดเจน":"ยืนยันไม่รวม "+selectedCount+" แถวจากชุดปรับราคา"),box("bar",btn("กลับ",()=>setBulkAction("")),btn("ยืนยันการเลือก",()=>run(applyBulk),true,busy))),
         !filteredRows.length?note("ไม่พบรายการที่ตรงกับตัวกรอง"):box("scroll",h("table",null,h("thead",null,h("tr",null,["เลือก","สินค้า / SKU","ราคาเดิม (฿)","ราคาใหม่ (฿)","ส่วนต่างราคา (฿)","สถานะ",""].map((title,index)=>h("th",{key:title,scope:"col",className:index>1&&index<5?"ai-price-number":""},title)))),
-          h("tbody",null,pageRows.map(({row:v,index:k,delta})=>h("tr",{key:k},h("td",null,h("input",{type:"checkbox","aria-label":"เลือกแถว "+(k+1),checked:selectedRows.includes(k),disabled:busy||(!selectedRows.includes(k)&&selectedCount>=50)||!["draft","reviewed"].includes(v.state),onChange:e=>setSelectedRows(e.target.checked?[...selectedRows,k]:selectedRows.filter(index=>index!==k))})),h("td",null,h("strong",null,v.product?.name||v.model||v.sku),note(v.product?.sku||v.sku)),h("td",{className:"ai-price-number"},formatMinor(priceMinor(baseline(v,job.mode)))),h("td",{className:"ai-price-number"},formatMinor(priceMinor(v.price))),h("td",{className:"ai-price-number "+(delta>0n?"ai-price-increase":delta<0n?"ai-price-decrease":"")},formatMinor(delta,true)),h("td",null,unmatched(v)?"ยังไม่จับคู่":job.mode==="temporary"?states[v.state]:(validationLabels[validationState(v)]||states[v.state]),v.error&&note(v.error)),h("td",null,h("button",{type:"button","aria-pressed":i===k,disabled:busy,onClick:()=>openRow(k)},"ตรวจสอบ"))))))),
-        box("bar",btn("ก่อนหน้า",()=>setRowPage(shownPage-1),false,busy||shownPage<=1),"หน้า "+shownPage+" / "+Math.max(1,Math.ceil(filteredRows.length/25))+" · "+filteredRows.length+" รายการ",btn("ถัดไป",()=>setRowPage(shownPage+1),false,busy||shownPage*25>=filteredRows.length))),
+          h("tbody",null,pageRows.map(({row:v,index:k,delta})=>h("tr",{key:k, "aria-current": i===k ? "true" : undefined},h("td",null,h("input",{type:"checkbox","aria-label":"เลือกแถว "+(k+1),checked:selectedRows.includes(k),disabled:busy||(!selectedRows.includes(k)&&selectedCount>=50)||!selectable(v),onChange:e=>setSelectedRows(e.target.checked?[...selectedRows,k]:selectedRows.filter(index=>index!==k))})),h("td",null,h("strong",null,rowLabel({row:v,index:k})),note(v.sku),v.product?.id&&note(v.product.name+" · "+v.product.sku)),h("td",{className:"ai-price-number"},formatMinor(priceMinor(baseline(v,job.mode)))),h("td",{className:"ai-price-number"},formatMinor(priceMinor(v.price))),h("td",{className:"ai-price-number "+(delta>0n?"ai-price-increase":delta<0n?"ai-price-decrease":"")},formatMinor(delta,true)),h("td",null,v.skip_reason==="missing_product"?"ข้าม · ไม่มีสินค้าในระบบ":v.state==="draft"&&unmatched(v)?(candidate(k)?.id?"รอตรวจ · พบสินค้าใกล้เคียง":"รอตรวจ · ค้นหาสินค้า"):job.mode==="temporary"?states[v.state]:(validationLabels[validationState(v)]||states[v.state]),v.error&&note(v.error)),h("td",null,h("button",{type:"button","aria-pressed":i===k,disabled:busy,onClick:()=>openRow(k)},i===k?"กำลังตรวจ":"ตรวจสอบ"))))))),
+        box("bar",btn("ก่อนหน้า",()=>setRowPage(shownPage-1),false,busy||shownPage<=1),"หน้า "+shownPage+" / "+pageCount+" · "+filteredRows.length+" รายการ",btn("ถัดไป",()=>setRowPage(shownPage+1),false,busy||shownPage>=pageCount))),
       ),
     );
   }
