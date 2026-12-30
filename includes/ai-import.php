@@ -50,9 +50,14 @@ final class AIImport {
     private static function read(string $id,string $slot='draft',bool $worker=false):array {
         global $wpdb;
         $sql=$wpdb->prepare('SELECT payload FROM '.self::table().' WHERE job=%s AND slot=%s AND expires>%d',$id,$slot,time());
-        if (!$worker) $sql.=$wpdb->prepare(' AND actor=%d',get_current_user_id());
+        if (!$worker&&$slot!=='draft') $sql.=$wpdb->prepare(' AND actor=%d',get_current_user_id());
         $data=json_decode((string)$wpdb->get_var($sql),true);
         if (!is_array($data)) throw new \RuntimeException('ไม่พบงานหรือหมดอายุแล้ว');
+        if (!$worker&&$slot==='draft') {
+            $owner=(int)$data['actor']===get_current_user_id();
+            $permitted=!empty($data['team'])?PriceAccess::manage()&&($owner||!in_array($data['state'],['upload','running'],true)):$owner;
+            if (!$permitted) throw new \RuntimeException('ไม่พบงานหรือหมดอายุแล้ว');
+        }
         if (!$worker&&$slot==='draft') foreach($data['rows']??[] as $index=>$row) {
             if (!empty($row['product']['id'])&&!PriceAccess::product((int)$row['product']['id'])) throw new \RuntimeException('ขอบเขตสิทธิ์สินค้าเปลี่ยน กรุณาตรวจสอบงาน');
             if ($data['state']==='review'&&$row['state']==='skip'&&!isset($row['skip_reason'])&&AIPrices::needsConfirmation($row)) {
@@ -65,14 +70,153 @@ final class AIImport {
     public static function approvedSource(string $draft,int $page):array { return self::read($draft,'page-'.$page,true); }
     private static function save(array &$job):void {
         $job['revision']++;
+        if (!empty($job['team'])) {
+            $previous=$job['revision']>1?self::read($job['id'],'draft',true):[];
+            foreach ($job['rows'] as $index=>&$row) {
+                $row['row_id']??=wp_generate_uuid4();
+                if (($previous['rows'][$index]??null)!==$row) $row['row_version']=$job['revision'];
+            }
+            unset($row);
+        }
         self::store($job,'draft',$job);
-        self::store($job,'summary',array_intersect_key($job,array_flip(['id','mode','expires','revision','state','name','done'])));
+        $summary=array_intersect_key($job,array_flip(['id','mode','expires','revision','state','name','done','team']));
+        self::store($job,'summary',$summary);
+        if (!empty($job['team'])) {
+            $summary['total']=count($job['rows']);
+            $summary['actor']=$job['actor'];
+            $summary['pending']=count(array_filter($job['rows'],[self::class,'teamPending']));
+            $summary['checked']=count(array_filter($job['rows'],static fn($row)=>in_array($row['state'],['reviewed','saved'],true)));
+            self::store($job,'team-summary',$summary);
+        }
     }
-    private static function locked(string $id,callable $run):mixed {
+    private static function locked(string $id,callable $run,int $wait=0):mixed {
         global $wpdb;
         $lock='sdd-ai-'.md5(DB_NAME.$wpdb->prefix.$id);
-        if ((int)$wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s,0)',$lock))!==1) throw new \RuntimeException('มีงานกำลังทำอยู่ กรุณาลองใหม่');
+        if ((int)$wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s,%d)',$lock,$wait))!==1) throw new \RuntimeException('มีงานกำลังทำอยู่ กรุณาลองใหม่');
         try {return $run();} finally {$wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)',$lock));}
+    }
+    private static function teamPending(array $row):bool {
+        return $row['state']==='draft'||!empty($row['needs_help'])||($row['skip_reason']??'')==='paused';
+    }
+    private static function teamPosition(array $job):int {
+        $saved=null;
+        try { $saved=self::read($job['id'],'team-position-'.get_current_user_id(),true); }
+        catch (\RuntimeException $e) { /* First visit to this draft. */ }
+        $leases=self::teamLeases($job);
+        $start=(int)($saved['index']??0);
+        $count=count($job['rows']);
+        for ($n=0;$n<$count;$n++) {
+            $index=($start+$n)%$count;
+            if ($job['rows'][$index]['state']==='draft'&&!isset($leases[$index])) return $index;
+        }
+        return min($start,max(0,$count-1));
+    }
+    private static function teamLeases(array $job):array {
+        global $wpdb;
+        $data=$wpdb->get_var($wpdb->prepare('SELECT payload FROM '.self::table().' WHERE job=%s AND slot=%s AND expires>%d',$job['id'],'team-leases',time()));
+        if ($wpdb->last_error) throw new \RuntimeException('ตรวจสอบแถวที่กำลังแก้ไขไม่ได้');
+        $leases=json_decode((string)$data,true)?:[];
+        return array_filter($leases,static fn($lease)=>$lease['until']>time());
+    }
+    private static function teamChanges(array $job,int $since):array {
+        $changes=['revision'=>$job['revision'],'state'=>$job['state'],'price_job'=>$job['price_job']??null,
+            'price_settings'=>$job['price_settings']??null,'total'=>count($job['rows']),'rows'=>[],'locks'=>[]];
+        foreach ($job['rows'] as $index=>$row) {
+            if (($row['row_version']??0)>$since) $changes['rows'][$index]=$row;
+        }
+        foreach (self::teamLeases($job) as $index=>$lease) {
+            $changes['locks'][$index]=['user'=>$lease['user'],'name'=>$lease['name']];
+        }
+        return $changes;
+    }
+    private static function teamLease(array $job,array $in,bool $release):array {
+        $index=$in['index']??null;$client=$in['client']??null;
+        if ($job['state']!=='review'||!is_int($index)||!isset($job['rows'][$index])||!is_string($client)||!wp_is_uuid($client,4)) {
+            throw new \RuntimeException('กรุณาเปิดรายการอีกครั้ง');
+        }
+        $leases=self::teamLeases($job);
+        $user=get_current_user_id();
+        $current=$leases[$index]??null;
+        $mine=$current&&$current['user']===$user&&$current['client']===$client;
+        if ($release) {
+            if ($mine&&$current['token']===($in['token']??null)) {
+                unset($leases[$index]);
+                self::store($job,'team-leases',$leases);
+            }
+            return ['released'=>true];
+        }
+        $row=$job['rows'][$index];
+        if (($in['row_id']??null)!==$row['row_id']||($in['row_version']??null)!==$row['row_version']||
+            !in_array($row['state'],['draft','reviewed','skip'],true)) throw new \RuntimeException('รายการเปลี่ยนแล้ว กรุณาตรวจข้อมูลล่าสุด');
+        if ($current&&!$mine) return ['busy'=>true,'name'=>$current['name']];
+        foreach ($leases as $key=>$lease) {
+            if ($lease['user']===$user&&$lease['client']===$client&&$key!==$index) unset($leases[$key]);
+        }
+        $token=$mine?$current['token']:wp_generate_uuid4();
+        if (!$mine) self::store($job,'team-position-'.$user,['index'=>$index]);
+        $leases[$index]=['user'=>$user,'name'=>wp_get_current_user()->display_name,'client'=>$client,'token'=>$token,'until'=>time()+90];
+        self::store($job,'team-leases',$leases);
+        return ['token'=>$token,'seconds'=>90];
+    }
+    private static function teamEdit(array &$job,int $index,array $in,string $action):array {
+        global $wpdb;
+        $request=$in['request_id']??null;
+        if (!is_string($request)||!wp_is_uuid($request,4)||!isset($job['rows'][$index])) throw new \RuntimeException('ข้อมูลคำขอไม่ครบ');
+        $actor=get_current_user_id();
+        $slot='audit-team-'.$request;
+        $digest=hash('sha256',wp_json_encode([$actor,$index,$action,$in]));
+        $previous=$wpdb->get_var($wpdb->prepare('SELECT payload FROM '.self::table().' WHERE job=%s AND slot=%s',$job['id'],$slot));
+        if ($wpdb->last_error) throw new \RuntimeException('ตรวจประวัติรายการไม่สำเร็จ');
+        if ($previous!==null) {
+            if ($digest!==(json_decode($previous,true)['digest']??null)) throw new \RuntimeException('คำขอนี้ถูกใช้กับข้อมูลอื่นแล้ว');
+            return $job;
+        }
+        $before=$job['rows'][$index];
+        $leases=self::teamLeases($job);
+        $lease=$leases[$index]??null;
+        if (!$lease||$lease['user']!==$actor||$lease['token']!==($in['token']??null)||$lease['client']!==($in['client']??null)||
+            $before['row_id']!==($in['row_id']??null)||$before['row_version']!==($in['row_version']??null)) {
+            throw new \RuntimeException('แถวนี้เปลี่ยนหรือหมดเวลาแก้ไข กรุณาตรวจข้อมูลล่าสุด');
+        }
+        $originalRows=$job['rows'];
+        if ($action==='discussion') {
+            $message=Policy::changeReason($in['message']??'');
+            if (is_wp_error($message)||$message==='') throw new \RuntimeException('ระบุข้อความสั้น ๆ สำหรับทีม');
+            $job['rows'][$index]['discussion'][]=['actor'=>$actor,'name'=>wp_get_current_user()->display_name,'message'=>$message,'time'=>time()];
+            $job['rows'][$index]['needs_help']=true;
+            $job['rows'][$index]['state']='draft';
+            unset($job['rows'][$index]['skip_reason'],$job['rows'][$index]['reviewer'],$job['rows'][$index]['reviewedAt']);
+        } else {
+            AIPrices::edit($job,$index,$in);
+            if (($in['skip']??false)===true&&($in['skip_reason']??'')==='paused') $job['rows'][$index]['skip_reason']='paused';
+            if (in_array($job['rows'][$index]['state'],['reviewed','skip'],true)) unset($job['rows'][$index]['needs_help']);
+        }
+        $changes=[];
+        $job['rows'][$index]['last_editor']=wp_get_current_user()->display_name;
+        $job['rows'][$index]['last_actor']=$actor;
+        $job['rows'][$index]['last_edit']=time();
+        foreach ($job['rows'] as $key=>$row) {
+            if ($key===$index) continue;
+            if ($row!==$originalRows[$key]) {
+                if (isset($leases[$key])) throw new \RuntimeException('มีผู้กำลังตรวจรายการซ้ำ กรุณาตรวจอีกครั้ง');
+                if (!empty($row['needs_help'])) throw new \RuntimeException('กรุณาตรวจแถวซ้ำที่ทีมขอให้ช่วยดูก่อน');
+                $changes[]=$key;
+            }
+        }
+        if ($wpdb->query('START TRANSACTION')===false) throw new \RuntimeException('เริ่มบันทึกงานทีมไม่ได้');
+        try {
+            self::save($job);
+            $after=$job['rows'][$index];
+            self::store($job,$slot,['digest'=>$digest,'actor'=>$actor,'time'=>time(),'index'=>$index,'action'=>$action,
+                'before'=>$before,'after'=>$after,'duplicates'=>$changes]);
+            unset($leases[$index]);
+            self::store($job,'team-leases',$leases);
+            if ($wpdb->query('COMMIT')===false) throw new \RuntimeException('บันทึกงานทีมไม่สำเร็จ');
+        } catch (\Throwable $error) {
+            $wpdb->query('ROLLBACK');
+            throw $error;
+        }
+        return $job;
     }
     private static function enqueue(string $id,int $delay=0):void {
         if (function_exists('as_schedule_single_action')) {
@@ -96,6 +240,10 @@ final class AIImport {
         $job=['id'=>wp_generate_uuid4(),'actor'=>get_current_user_id(),'mode'=>$mode,'expires'=>time()+7*DAY_IN_SECONDS,
             'name'=>sanitize_file_name($in['name']??''),'state'=>'upload','done'=>0,'revision'=>0,'pages'=>[],'rows'=>[],'files'=>[],'size'=>0,
             'ocr'=>!$templateOnly&&$settings['ocr'],'pdf_text'=>!$settings['force_ocr_pdf'],'transport'=>$settings['transport'],'destination'=>self::destination(),'hash'=>$hash,'template_only'=>$templateOnly,'workflow_version'=>2];
+        if (($in['team']??false)===true) {
+            if (!PriceAccess::manage()) throw new \RuntimeException('ไม่มีสิทธิ์เปิดงานทีม');
+            $job['team']=true;
+        }
         if ($mode!=='temporary'&&isset($in['price_settings'])) {
             if (!is_array($in['price_settings'])) throw new \RuntimeException('ข้อมูลตั้งค่าการปรับราคาไม่ถูกต้อง');
             $preferences=self::priceSettings($in['price_settings']);
@@ -466,6 +614,7 @@ final class AIImport {
             try {
                 self::locked($id,static function()use($wpdb,$id){
                     $job=self::read($id);
+                    if (!empty($job['team'])&&self::teamLeases($job)) throw new \RuntimeException('มีผู้กำลังตรวจงานนี้ กรุณาให้ทีมบันทึกก่อน');
                     if (!empty($job['price_job'])) {
                         $linked=PriceUpdates::detail($job['price_job']);
                         if (is_wp_error($linked)||in_array($linked['state'],['pending_approval','scheduled','processing','sync_pending'],true)) throw new \RuntimeException('งานนี้อยู่ระหว่างอนุมัติหรือดำเนินการ กรุณาเก็บเอกสารไว้ก่อน');
@@ -477,7 +626,7 @@ final class AIImport {
                     }
                     // Keep the existing price audit records for their normal retention period.
                     $sql=$wpdb->prepare("DELETE FROM ".self::table()." WHERE job=%s AND actor=%d AND slot NOT LIKE %s",
-                        $id,get_current_user_id(),'audit-%');
+                        $id,$job['actor'],'audit-%');
                     if ($wpdb->query($sql)===false) throw new \RuntimeException('ลบงานไม่สำเร็จ');
                     if (function_exists('as_unschedule_all_actions')) as_unschedule_all_actions(self::WORK,[$id],'sdd-ai');
                     wp_clear_scheduled_hook(self::WORK,[$id]);
@@ -494,7 +643,7 @@ final class AIImport {
         $base='ai/imports/(?P<job>[a-f0-9-]{36})';
         foreach(['ai/settings'=>['GET','POST'],'ai/test'=>['POST'],'ai/imports'=>['GET','POST'],'ai/imports/delete'=>['POST'],'ai/find'=>['GET'],
             $base=>['GET'],$base.'/pages/(?P<page>\d+)'=>['GET'],$base.'/rows/(?P<row>\d+)'=>['POST'],
-            $base.'/(?P<action>upload|run|retry|cancel|confirm|rollback|resume|dates|price-preview|price-submit|price-revise|price-settings|manual-map|recommend|bulk-review|bulk-exclude)'=>['POST']] as $route=>$methods) {
+            $base.'/(?P<action>upload|run|retry|cancel|confirm|rollback|resume|dates|price-preview|price-submit|price-revise|price-settings|manual-map|recommend|bulk-review|bulk-exclude|team|claim|release|discussion)'=>['POST']] as $route=>$methods) {
             register_rest_route('sdd/v1','/'.$route,['methods'=>$methods,
                 'permission_callback'=>static function($r)use($route){
                     $admin=in_array($route,['ai/settings','ai/test'],true);
@@ -516,21 +665,61 @@ final class AIImport {
             if ($path==='/sdd/v1/ai/imports') {
                 if ($post) return self::start($in);
                 $list=$wpdb->get_col($wpdb->prepare("SELECT payload FROM ".self::table()." WHERE slot='summary' AND actor=%d AND expires>%d ORDER BY expires DESC LIMIT 100",get_current_user_id(),time()));
-                return ['jobs'=>array_map(fn($v)=>json_decode($v,true),$list),'ocr'=>AIClient::settings()['ocr'],'enabled'=>AIClient::settings()['enabled'],'transport'=>AIClient::settings()['transport'],'gateway'=>AIClient::settings()['transport']==='gateway'?array_intersect_key(AIGateway::status(),array_flip(['ready','online','ai_online','paused'])):null];
+                $jobs=array_values(array_filter(array_map(fn($v)=>json_decode($v,true),$list),static fn($job)=>empty($job['team'])));
+                $team=[];
+                if (PriceAccess::manage()) {
+                    $shared=$wpdb->get_col($wpdb->prepare("SELECT payload FROM ".self::table()." WHERE slot='team-summary' AND expires>%d ORDER BY expires DESC LIMIT 100",time()));
+                    foreach ($shared as $value) {
+                        $summary=json_decode($value,true);
+                        try { $draft=self::read($summary['id']); } catch (\RuntimeException) { continue; }
+                        if (!empty($draft['team'])) $team[]=$summary;
+                    }
+                }
+                return ['jobs'=>$jobs,'team_jobs'=>$team,'ocr'=>AIClient::settings()['ocr'],'enabled'=>AIClient::settings()['enabled'],'transport'=>AIClient::settings()['transport'],'gateway'=>AIClient::settings()['transport']==='gateway'?array_intersect_key(AIGateway::status(),array_flip(['ready','online','ai_online','paused'])):null];
             }
             $id=$params['job'];
             if (!$post) {
                 // Source access follows the current draft's product scope as well as its owner.
-                if (isset($params['page'])) self::read($id);
-                $data=self::read($id,isset($params['page'])?'page-'.(int)$params['page']:'draft');
+                $data=self::read($id);
+                if (isset($params['page'])) return self::read($id,'page-'.(int)$params['page'],true);
+                if (!empty($data['team'])&&$r->get_param('since')!==null) return self::teamChanges($data,(int)$r->get_param('since'));
                 if (!isset($params['page'])&&$r->get_param('suggestions')!==null) {
                     if ($data['state']!=='review'||($data['mode']==='temporary'&&!PriceAccess::manage())) throw new \RuntimeException('กรุณาเปิดแบบร่างสำหรับตรวจสอบ');
                     return AIPrices::suggestions($data,max(0,(int)$r->get_param('suggestions')));
                 }
-                return isset($params['page'])?$data:self::decorate($data);
+                if (!empty($data['team'])&&$data['state']==='review') $data['resume_index']=self::teamPosition($data);
+                return self::decorate($data);
             }
+            $wait=isset($params['row'])||in_array($params['action']??'',['claim','release','discussion'],true)?2:0;
             return self::locked($id,static function()use($r,$id,$params,$in){
                 $job=self::read($id);$action=$params['action']??'row';
+                if ($action==='team') {
+                    if (!PriceAccess::manage()||$job['state']!=='review'||(int)$job['actor']!==get_current_user_id()) {
+                        throw new \RuntimeException('เปิดงานทีมได้จากแบบร่างที่คุณสร้าง');
+                    }
+                    if (!empty($job['team'])) return $job;
+                    if (($in['revision']??null)!==$job['revision']) throw new \RuntimeException('กรุณาเปิดงานล่าสุด');
+                    $job['team']=true;
+                    if ($job['mode']!=='temporary') $job['workflow_version']=2;
+                    self::save($job);
+                    return $job;
+                }
+                if (!empty($job['team'])) {
+                    if (in_array($action,['claim','release'],true)) return self::teamLease($job,$in,$action==='release');
+                    if ($job['state']==='review'&&in_array($action,['row','discussion'],true)) {
+                        return self::teamEdit($job,(int)($params['row']??$in['index']??-1),$in,$action);
+                    }
+                    if (in_array($action,['bulk-review','bulk-exclude','dates','retry','manual-map','confirm','rollback','price-preview','price-submit'],true)) {
+                        if (self::teamLeases($job)) throw new \RuntimeException('มีแถวที่กำลังแก้ไข กรุณาให้ทีมบันทึกก่อน');
+                    }
+                    if (in_array($action,['price-preview','price-submit','confirm'],true)) {
+                        foreach ($job['rows'] as $row) {
+                            if (self::teamPending($row)) {
+                                throw new \RuntimeException('ยังมีรายการรอตรวจหรือพักไว้ กรุณาตรวจให้ครบก่อนยืนยัน');
+                            }
+                        }
+                    }
+                }
                 if (($job['mode']==='temporary'||in_array($action,['confirm','rollback'],true))&&!PriceAccess::manage()) {PriceUpdates::audit('','staff_mutation_denied',['action'=>$action]);return API::error('forbidden','ไม่มีสิทธิ์ดำเนินการปรับราคา',403);}
                 if ($action==='upload') {
                     self::upload($job,$r->get_file_params()['file']??[],$r->get_body_params());
@@ -549,8 +738,11 @@ final class AIImport {
                         if (!$row||!PriceAccess::product($product)) return API::error('forbidden','เลือกสินค้าที่เข้าถึงได้ก่อน',403);
                         $current=TemporarySales::snapshot(Writer::fresh($product));$field=$job['mode']==='regular'?'regular_price':'sale_price';
                         $facts=['product_id'=>$product,'price_type'=>$job['mode'],'sku'=>$row['product']['sku'],'current_price'=>$current[$field],'proposed_price'=>$row['price'],'source_warning'=>$row['warning'],'review_error'=>$row['error'],'regular_price'=>$current['regular_price'],'permanent_sale'=>$current['sale_price'],'warning_percent'=>PriceUpdates::rules()['warning_percent']];
-                        if (AIClient::settings()['transport']==='gateway') return AIGateway::recommend($job,$index,$facts);
-                        $slot='recommend-'.$job['revision'].'-'.$index.'-'.substr(hash('sha256',self::destination()),0,12);
+                        if (AIClient::settings()['transport']==='gateway') {
+                            $job['revision']=$row['row_version']??$job['revision'];
+                            return AIGateway::recommend($job,$index,$facts);
+                        }
+                        $slot='recommend-'.($row['row_version']??$job['revision']).'-'.$index.'-'.substr(hash('sha256',self::destination()),0,12);
                         try {$cached=self::read($id,$slot);} catch (\RuntimeException) {$cached=null;}
                         if ($cached!==null) return $cached;
                         $result=['state'=>'completed','result'=>AIClient::recommend($facts)];self::store($job,$slot,$result);return $result;
@@ -597,7 +789,7 @@ final class AIImport {
                                 if (!isset($job['rows'][$index])) throw new \RuntimeException('ไม่พบรายการที่เลือก');
                                 $row=&$job['rows'][$index];
                                 if (!in_array($row['state'],['draft','reviewed'],true)) {unset($row);continue;}
-                                if ($action==='bulk-exclude') {$row['state']='skip';$row['skip_reason']='excluded_by_user';$row['excluded_by']=get_current_user_id();$row['excluded_at']=time();unset($row);continue;}
+                                if ($action==='bulk-exclude') {$row['state']='skip';$row['skip_reason']='excluded_by_user';$row['excluded_by']=get_current_user_id();$row['excluded_at']=time();unset($row['needs_help']);unset($row);continue;}
                                 if (AIPrices::needsConfirmation($row)) {unset($row);continue;}
                                 // Only verified, unambiguous source SKU rows may be reviewed in bulk.
                                 if (($row['method']??'')!=='SKU'||($row['product']['sku']??null)!==$row['sku']) {unset($row);continue;}
@@ -605,7 +797,7 @@ final class AIImport {
                                 AIPrices::edit($job,$index,$values);
                             }
                         } elseif ($action==='manual-map'&&$job['mode']!=='temporary'&&in_array($job['pages'][$i]['state']??'',['error','empty'],true)) {
-                            $src=self::read($id,'page-'.$i);
+                            $src=self::read($id,'page-'.$i,!empty($job['team']));
                             if (!is_int($in['sku_column']??null)||!is_int($in['price_column']??null)||!is_int($in['name_column']??null)) throw new \RuntimeException('กรุณาเลือกคอลัมน์');
                             $mapped=AIDocuments::mappedRows($src,$in['sku_column'],$in['price_column'],$in['name_column']);
                             if (count($mapped)+count($job['rows'])>500) throw new \RuntimeException('เกิน 500 รายการ กรุณาแบ่งเอกสาร');
@@ -632,13 +824,13 @@ final class AIImport {
                             if (!$undo&&($job['workflow_version']??1)>=2&&$job['mode']!=='temporary'&&$job['rows'][$i]['state']!=='writing') return API::error('price_preview_required','กรุณาตรวจสรุปการปรับราคาและยืนยันเวอร์ชันที่ได้รับอนุมัติ',409);
                             AIPrices::apply($job,$i,$undo,static function()use(&$job){self::save($job);});
                             $row=$job['rows'][$i];
-                            self::store($job,'audit-'.$i.'-'.$job['revision'],['product'=>$row['product'],'mode'=>$job['mode'],'actor'=>$job['actor'],'time'=>time(),'page'=>$row['page'],'ai'=>$row['ai'],'origin'=>$row['origin']??'ai','price'=>$row['price'],'kind'=>$row['kind'],'originalKind'=>$row['originalKind']??null,'before'=>$row['base']??null,'operation'=>$row['op']??null,'undo'=>$row['undo']??null,'state'=>$row['state']]);
+                            self::store($job,'audit-'.$i.'-'.$job['revision'],['product'=>$row['product'],'mode'=>$job['mode'],'actor'=>get_current_user_id(),'time'=>time(),'page'=>$row['page'],'ai'=>$row['ai'],'origin'=>$row['origin']??'ai','price'=>$row['price'],'kind'=>$row['kind'],'originalKind'=>$row['originalKind']??null,'before'=>$row['base']??null,'operation'=>$row['op']??null,'undo'=>$row['undo']??null,'state'=>$row['state']]);
                         } else throw new \RuntimeException('คำสั่งไม่ถูกต้อง');
                     } else throw new \RuntimeException('สถานะงานเปลี่ยนแล้ว');
                 }
                 self::persist($job);
                 return self::decorate($job);
-            });
+            },$wait);
         } catch (\mysqli_sql_exception) {return API::error('ai_database','ยังยืนยันผลการดำเนินงานไม่ได้ กรุณาตรวจสถานะล่าสุด',503);}
         catch (\RuntimeException $e) {return API::error('ai_import',$e->getMessage(),409);}
         catch (\Throwable $e) {return API::error('ai_failed','ไม่สามารถดำเนินการได้ ตรวจรูปแบบข้อมูลและสถานะงาน',400);}

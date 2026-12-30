@@ -63,6 +63,7 @@
   const baseline = (row, mode) => mode === "temporary" ? row.product?.current :
     (row.base || row.product?.base)?.[mode === "regular" ? "regular_price" : "sale_price"];
   function validationState(row) {
+    if (row.skip_reason==="paused") return "paused";
     if (row.state==="skip") return row.skip_reason==="no_change"?"no_change":row.skip_reason==="duplicate"?"duplicate":"excluded";
     if (row.error?.includes("สินค้าซ้ำแต่ราคาต่างกัน")) return "conflict";
     if (row.error) return "error";
@@ -599,6 +600,7 @@
       const removed = new Set(result.deleted);
       setSelected((prev) => prev.filter((id) => !removed.has(id)));
       L((prev) => prev.filter((j) => !removed.has(j.id)));
+      setTeamJobs(prev=>prev.filter(j=>!removed.has(j.id)));
       setPendingDelete([]);
       setDeleteFeedback(
         "ลบแล้ว " + result.deleted.length + " งาน" +
@@ -607,6 +609,8 @@
       );
     }
     const [gatewayStatus, setGatewayStatus] = state(null);
+    const [teamJobs, setTeamJobs] = state([]);
+    const [team, setTeam] = state(false);
     const [templateOnly, setTemplateOnly] = state(false);
     const [execution,setExecution]=state("immediate"),[date,setDate]=state(""),[time,setTime]=state("00:00");
     const priceTypes=[
@@ -624,6 +628,7 @@
       run(async () => {
         const v = await api("ai/imports");
         L(v.jobs);
+        setTeamJobs(v.team_jobs || []);
         E(v.enabled);
         setOCR(v.ocr);
         setGatewayStatus(v.gateway);
@@ -663,6 +668,7 @@
         hash,
         name: files[0].name,
         repeat,
+        team: cfg.canApprovePrices === true && team,
         template_only: useTemplate,
         ...(mode!=="temporary"?{price_settings:{execution,date,time}}:{}),
       });
@@ -717,6 +723,9 @@
       box(
         "card",
         h("h2", null, "เลือกเอกสารราคา"),
+        cfg.canApprovePrices && h("label", null,
+          h("input", {type:"checkbox",checked:team,disabled:busy,onChange:e=>setTeam(e.target.checked)}),
+          " เปิดเป็นงานทีม · แอดมินที่จัดการราคาได้ทุกคนตรวจและยืนยันได้"),
         ocr &&
           note(
             "อ่านข้อความ PDF หรือ OCR ในเครื่อง · เปิดหน้านี้ไว้จนกว่าจะอัปโหลดครบทุกหน้า",
@@ -796,9 +805,19 @@
       ),
       box(
         "card",
-        h("h2", null, "งานของฉัน"),
+        h("h2", null, "งานนำเข้า"),
         note("เอกสารและร่างหมดอายุหลังอัปโหลด 7 วัน"),
-        list.length === 0 && "ยังไม่มีงาน",
+        cfg.canApprovePrices && teamJobs.length > 0 && h("section", {className:"ai-team-jobs"},
+          h("h3", null, "งานทีม"),
+          teamJobs.map(j => h("div",{key:j.id,className:"ai-test ai-job"},
+            box("job-info", h("strong",null,j.name || "เอกสารไม่มีชื่อ"),
+              note("ผู้สร้าง #" + j.actor + " · รอตรวจ " + j.pending + " แถว"),
+              note(modes[j.mode] + " · " + (j.state==="submitted" ? "ส่งรายการแล้ว" : stages[j.state]) +
+                " · ตรวจแล้ว " + j.checked + "/" + j.total + " · ถึง " + new Date(j.expires*1000).toLocaleString("th-TH"))),
+            btn("เปิดงานทีม",()=>run(async()=>open(await api("ai/imports/"+j.id))),false,busy),
+            btn("ลบ",()=>setPendingDelete([j.id]),false,busy||!!pendingDelete.length)))),
+        h("h3",null,"งานของฉัน"),
+        list.length === 0 && !teamJobs.length && "ยังไม่มีงาน",
         list.length > 0 &&
           box("bar",
             h("label", { className: "ai-job-check" },
@@ -817,6 +836,7 @@
         pendingDelete.length > 0 &&
           h("div", { className: "ai-delete-confirm", role: "group", "aria-label": "ยืนยันลบงาน" },
             h("strong", null, "ลบ " + pendingDelete.length + " งาน?"),
+            teamJobs.some(j=>pendingDelete.includes(j.id)) && note("งานทีมนี้จะหายจากรายการของแอดมินทุกคน"),
             note("เอกสารและร่างจะถูกลบถาวร ราคาที่บันทึกไปแล้วจะยังมีผลและประวัติราคาจะยังอยู่ หากต้องการย้อนราคาจากงานนี้ ให้ทำก่อนลบ"),
             box("bar",
               btn("ยกเลิก", () => setPendingDelete([]), false, busy),
@@ -869,6 +889,33 @@
     const matches = recovered.filter(line => hasSku(line.text));
     return matches.length === 1 ? matches[0].box : null;
   }
+  function usePaperDrag() {
+    const paper = ref(null);
+    const drag = ref(null);
+    const startDrag = e => {
+      if (!e.isPrimary || e.button !== 0 || e.pointerType === "touch") return;
+      const panel = e.currentTarget;
+      if (panel.scrollWidth <= panel.clientWidth && panel.scrollHeight <= panel.clientHeight) return;
+      drag.current = {id:e.pointerId, x:e.clientX, y:e.clientY, left:panel.scrollLeft, top:panel.scrollTop};
+      panel.setPointerCapture(e.pointerId);
+      panel.classList.add("ai-dragging");
+    };
+    const moveDrag = e => {
+      const start = drag.current;
+      if (!start || start.id !== e.pointerId) return;
+      e.currentTarget.scrollLeft = start.left + start.x - e.clientX;
+      e.currentTarget.scrollTop = start.top + start.y - e.clientY;
+    };
+    const stopDrag = e => {
+      if (drag.current?.id !== e.pointerId) return;
+      drag.current = null;
+      e.currentTarget.classList.remove("ai-dragging");
+    };
+    return {className:"ai-paper",ref:paper,tabIndex:0,role:"region",
+      "aria-label":"เอกสารต้นฉบับ ลากเพื่อเลื่อนดู",
+      onPointerDown:startDrag,onPointerMove:moveDrag,onPointerUp:stopDrag,
+      onPointerCancel:stopDrag,onLostPointerCapture:stopDrag};
+  }
   function Source({ job, r, api, busy, retry, manualMap, cfg, index }) {
     const [page, P] = state(r?.page || 0),
       [src, S] = state(null),
@@ -876,7 +923,7 @@
       [error, E] = state("");
     const [skuColumn,setSkuColumn]=state(""),[priceColumn,setPriceColumn]=state(""),[nameColumn,setNameColumn]=state("0");
     const target = ref(null);
-    const paper = ref(null);
+    const paper = usePaperDrag();
     const [recovered, setRecovered] = state(null);
     const cachedLines = ref(new Map());
     effect(() => {
@@ -921,7 +968,7 @@
       return () => { live = false; };
     }, [src, needsLocation, job.id]);
     const focus = () => {
-      const panel = paper.current, mark = target.current;
+      const panel = paper.ref.current, mark = target.current;
       if (!panel || !mark) return;
       const bounds = panel.getBoundingClientRect(), hit = mark.getBoundingClientRect();
       panel.scrollTop += hit.top - bounds.top - (panel.clientHeight - hit.height) / 2;
@@ -930,7 +977,7 @@
     };
     effect(() => {
       focus();
-    }, [src, r, zoom, recovered]);
+    }, [src, index, zoom, recovered]);
     return box(
       "card ai-source",
       box(
@@ -972,7 +1019,8 @@
       active && h("p", {className:"ai-source-caption",role:"status"},
         "แถว " + (index + 1) + " · " + (r.model || r.sku || "") +
         (src.image && !b ? (needsLocation ? " · กำลังหาตำแหน่งในภาพ…" : " · โปรดเทียบจากภาพเต็มหน้า") : "")),
-      h("div", {className:"ai-paper",ref:paper},
+      note("กดค้างแล้วลากเอกสารเพื่อเลื่อนดู · ใช้ + และ − เพื่อซูม"),
+      h("div", paper,
         error ||
           (!src
             ? "กำลังอ่านต้นฉบับ…"
@@ -980,7 +1028,7 @@
               ? h(
                   "div",
                   { style: { position: "relative", width: zoom + "%" } },
-                  h("img", { src: src.image, alt: meta.name, onLoad: focus }),
+                  h("img", { src: src.image, alt: meta.name, draggable:false, onLoad: focus }),
                   b &&
                     h("mark", {
                       ref: target,
@@ -1183,8 +1231,90 @@
         ),
     );
   }
+  function useTeamReview(job, index, row, editing, api, open) {
+    const client = ref(null);
+    const [locks, setLocks] = state({});
+    const [syncError, setSyncError] = state("");
+    const [lease, setLease] = state(null);
+    const [error, setError] = state("");
+    const [retry, setRetry] = state(0);
+    const base = "ai/imports/" + job.id;
+    const active = job.team && editing && row && canMatch(row);
+    const held = active && lease?.index === index && lease.version === row.row_version;
+    effect(() => {
+      if (!job.team) return;
+      let live = true, running = false;
+      async function refresh() {
+        if (running || document.hidden) return;
+        running = true;
+        try {
+          const update = await api(base + "?since=" + job.revision);
+          if (!live) return;
+          setSyncError("");
+          setLocks(update.locks);
+          if (update.revision > job.revision) {
+            const latest = update.total === job.rows.length ? {
+              ...job, revision:update.revision, state:update.state, price_job:update.price_job,
+              price_settings:update.price_settings, rows:job.rows.map((item, i) => update.rows[i] || item),
+            } : await api(base);
+            if (live) open(previous => previous?.id === job.id && previous.revision < latest.revision ? latest : previous);
+          }
+        } catch (err) {
+          if (live) setSyncError(err.message);
+        } finally { running = false; }
+      }
+      refresh();
+      const timer = setInterval(refresh,5000);
+      document.addEventListener("visibilitychange",refresh);
+      return () => {
+        live = false;
+        clearInterval(timer);
+        document.removeEventListener("visibilitychange",refresh);
+      };
+    }, [job.id, job.team, job.revision]);
+    effect(() => {
+      setLease(null);
+      setError("");
+      if (!active) return;
+      client.current ??= crypto.randomUUID();
+      const input = {index, client:client.current, row_id:row.row_id, row_version:row.row_version};
+      let live = true, token = null, claiming = false;
+      const release = () => {
+        if (token) api(base + "/release",{...input,token}).catch(()=>{});
+      };
+      async function claim() {
+        if (claiming || document.hidden) return;
+        claiming = true;
+        try {
+          const result = await api(base + "/claim",input);
+          token = result.token;
+          if (!live) { release(); return; }
+          if (result.busy) {
+            setLease(null);
+            setError(result.name + " กำลังแก้แถวนี้");
+          } else {
+            setError("");
+            setLease({index,version:row.row_version,token});
+          }
+        } catch (err) {
+          if (live) { setLease(null); setError(err.message); }
+        } finally { claiming = false; }
+      }
+      claim();
+      const timer = setInterval(claim,30000);
+      document.addEventListener("visibilitychange",claim);
+      return () => {
+        live = false;
+        clearInterval(timer);
+        document.removeEventListener("visibilitychange",claim);
+        release();
+      };
+    }, [job.id, active, index, row?.row_version, retry]);
+    return { locks, held, error, syncError, retry:()=>setRetry(n=>n+1),
+      request:()=>({client:client.current,token:lease?.token,row_id:row.row_id,row_version:row.row_version,request_id:crypto.randomUUID()}) };
+  }
   function Review({ job, open, run, api, busy, cfg, home, setStep }) {
-    const [i, I] = state(Math.max(0, job.rows.findIndex(row => row.state === "draft"))),
+    const [i, I] = state(job.resume_index ?? Math.max(0, job.rows.findIndex(row => row.state === "draft"))),
       [edit, D] = state(null),
       [filter, F] = state(""),
       [summary, U] = state(""),
@@ -1200,6 +1330,12 @@
     const feedback = ref(null);
     const [reason, setReason] = state(null);
     const [choices, setChoices] = state({});
+    const [share, setShare] = state(false);
+    const [editingRow, setEditingRow] = state(null);
+    const [question, setQuestion] = state("");
+    const [settingsDirty, setSettingsDirty] = state(false);
+    const settingsRevision = ref(null);
+    const [summaryRevision, setSummaryRevision] = state(null);
     const [execution, setExecution] = state(job.price_settings?.execution||"immediate"), [date, setDate] = state(job.price_settings?.date||""), [time, setTime] = state(job.price_settings?.time||"00:00");
     const [groupName,setGroupName]=state(job.price_settings?.group_name||""),[businessNote,setBusinessNote]=state(job.price_settings?.business_note||"");
     const [plan, setPlan] = state(null), [warningAck, setWarningAck] = state(false), [excludeAck, setExcludeAck] = state(false);
@@ -1215,9 +1351,13 @@
       rows = job.rows,
       r = rows[i],
       d = edit || r;
+    const autoEdit = r?.state === "draft" && !(r.needs_help && Number(r.last_actor) === Number(cfg.userId));
+    const team = useTeamReview(job, i, r, !summary && (autoEdit || editingRow === i), api, open);
+    const blocked = index => !!team.locks[index] && !(index === i && team.held);
+    const waiting = row => row.state === "draft" || row.skip_reason === "paused" || row.needs_help;
     const ready = rows.filter((v) => v.state === "reviewed"),
       saved = rows.filter((v) => v.state === "saved");
-    const pending = rows.flatMap((row, index) => row.state === "draft" ? [index] : []);
+    const pending = rows.flatMap((row, index) => waiting(row) ? [index] : []);
     function candidate(index) {
       const row = rows[index];
       const matches = suggestions[index];
@@ -1228,7 +1368,8 @@
     const product = candidate(i);
     const selected = !!product?.id && (choices[i]?.id === product.id || r.product?.id === product.id);
     const reviewed = selected && !choices[i] && ["reviewed", "saved"].includes(d.state);
-    const editable = r && canMatch(r);
+    const conflict = job.team && edit && edit.row_version !== r?.row_version;
+    const editable = r && canMatch(r) && (!job.team || (team.held && !conflict));
     const skuDiffers = !!(product?.id && d?.sku && product.sku !== d.sku);
     const needsConfirmation = !!(d && product?.id && (restrictedKind(r) || product.id !== r.product?.id || (skuDiffers && !r.remap_reason)));
     const remapReason = reason ?? (skuDiffers && product.id === r.product?.id && r.remap_reason
@@ -1238,10 +1379,13 @@
       (!needsConfirmation || verified) && (!skuDiffers || !!remapReason.trim());
     const filteredRows = rows.map((row, index) => ({
       row, index, delta: priceDifference(baseline(row, job.mode), row.price),
-    })).filter(({row, delta}) => {
+    })).filter(({row, delta, index}) => {
       const matchesStatus = !filter || filter === row.state || filter === validationState(row) ||
         (filter === "unmatched" && unmatched(row)) || (filter === "issues" && (row.error || row.warning)) ||
-        (filter === "increase" && delta > 0n) || (filter === "decrease" && delta < 0n);
+        (filter === "increase" && delta > 0n) || (filter === "decrease" && delta < 0n) ||
+        (filter === "paused" && row.skip_reason === "paused") || (filter === "missing_product" && row.skip_reason === "missing_product") ||
+        (filter === "help" && row.needs_help) || (filter === "mine" && Number(row.reviewer) === Number(cfg.userId) && row.state === "reviewed") ||
+        (filter === "active" && !!team.locks[index]);
       return matchesStatus && [row.model, row.sku, row.product?.name, row.product?.sku, row.product?.id]
         .join(" ").toLowerCase().includes(query.toLowerCase());
     });
@@ -1255,9 +1399,10 @@
     const previous = filteredRows[position - 1]?.index;
     const following = filteredRows[position + 1]?.index;
     const remaining = position < 0 ? [] : filteredRows.slice(position + 1);
-    const nextPending = remaining.find(item => item.row.state === "draft");
-    const start = filteredRows.find(item => item.row.state === "draft" && found.includes(item.index));
-    const firstPending = filteredRows.find(item => item.row.state === "draft");
+    const available = item => item.row.state === "draft" && !blocked(item.index) && !(item.index === i && team.error);
+    const nextPending = remaining.find(available);
+    const start = filteredRows.find(item => available(item) && found.includes(item.index));
+    const firstPending = filteredRows.find(available);
     const pageSize = 25;
     const pageCount = Math.max(1, Math.ceil(filteredRows.length / pageSize));
     const shownPage = Math.min(rowPage, pageCount);
@@ -1304,7 +1449,7 @@
         returnFocus.current=false;
       }
     },[summary,plan]);
-    effect(()=>setRecommendation(null),[i,job.revision]);
+    effect(()=>setRecommendation(null),[i,r?.row_version??job.revision]);
     async function recommend() {
       setRecommendation(null);const request={revision:job.revision,index:i};
       for(let attempt=0;attempt<40;attempt++) {
@@ -1333,11 +1478,20 @@
     function move(n) {
       setReviewError("");
       setReviewNotice("");
+      setEditingRow(null);
+      setQuestion("");
       I(n);
       D(pendingEdits.current[n] || null);
       setVerified(false);
       setReason(null);
+      if (job.team) setChoices(previous => ({...previous,[i]:null}));
     }
+    effect(() => {
+      if (!job.team) return;
+      setVerified(false);
+      setReason(null);
+      setChoices(previous => ({...previous,[i]:null}));
+    }, [job.team, r?.row_version]);
     effect(() => {
       if (position >= 0) setRowPage(Math.floor(position / pageSize) + 1);
     }, [i, position]);
@@ -1350,16 +1504,20 @@
       skip = false,
       missingProduct = false,
       next = null,
+      discuss = false,
+      exclude = false,
     } = {}) {
-      if (lock.current) return;
+      if (lock.current || (job.team && !editable)) return;
       clearTimeout(timer.current);
       lock.current = true;
       const gen = generation.current;
       setReviewError("");
       setReviewNotice("");
       try {
-        const result = await api(base + "rows/" + i, {
+        const result = await api(base + (discuss ? "discussion" : "rows/" + i), {
           revision: job.revision,
+          ...(job.team ? team.request() : {}),
+          ...(discuss ? {index:i,message:question.trim()} : {}),
           price: d.price,
           remove_sale: !!d.remove_sale,
           scheduled_review: execution === "scheduled",
@@ -1374,9 +1532,12 @@
           remap_reason: review && skuDiffers ? remapReason.trim() : "",
           review,
           skip,
-          skip_reason: missingProduct ? "missing_product" : undefined,
+          skip_reason: missingProduct ? "missing_product" : job.team && skip && !exclude ? "paused" : undefined,
         });
-        open(result);
+        if (job.team) open(previous => previous?.id === result.id && previous.revision <= result.revision ? result : previous);
+        else open(result);
+        setEditingRow(job.team && !review && !skip && !discuss ? i : null);
+        setQuestion("");
         if (gen !== generation.current) return;
         D(null);
         delete pendingEdits.current[i];
@@ -1387,16 +1548,16 @@
         if (next !== null) move(next);
         else if (review && updated.state !== "reviewed" && updated.state !== "skip") {
           setReviewError(updated.error || "ยังตรวจรายการนี้ไม่สำเร็จ กรุณาตรวจข้อมูลอีกครั้ง");
-        } else if (review || skip) {
-          const nextRow = remaining.find(item => result.rows[item.index].state === "draft");
+        } else if (review || skip || discuss) {
+          const nextRow = remaining.find(item => result.rows[item.index].state === "draft" && !blocked(item.index) && (!discuss || item.index !== i));
           if (nextRow) {
             move(nextRow.index);
             reviewCard.current?.focus({preventScroll:true});
             reviewCard.current?.scrollIntoView({ block: "start" });
           }
-          const status = updated.state === "reviewed" ? "ตรวจแล้ว" :
+          const status = discuss ? "ส่งคำถามให้ทีมแล้ว" : updated.state === "reviewed" ? "ตรวจแล้ว" :
             updated.skip_reason === "missing_product" ? "ข้าม · ไม่มีสินค้าในระบบ" :
-            updated.skip_reason === "no_change" ? "ราคาเท่าเดิม จึงข้ามรายการนี้" : "พักไว้ก่อน";
+            updated.skip_reason === "no_change" ? "ราคาเท่าเดิม จึงข้ามรายการนี้" : exclude ? "ข้ามรายการนี้แล้ว" : "พักไว้ก่อน";
           setReviewNotice("แถว " + (i + 1) + " · " + status +
             (nextRow ? "" : " · ไม่มีแถวรอตรวจถัดไปในรายการนี้"));
         }
@@ -1417,7 +1578,7 @@
         e.returnValue = "";
       };
       window.addEventListener("beforeunload", warn);
-      if (!needsConfirmation && !restrictedKind(r)) timer.current = setTimeout(() => run(() => save()), 800);
+      if (!job.team && !needsConfirmation && !restrictedKind(r)) timer.current = setTimeout(() => run(() => save()), 800);
       return () => {
         clearTimeout(timer.current);
         window.removeEventListener("beforeunload", warn);
@@ -1425,7 +1586,11 @@
     }, [edit, job.revision, needsConfirmation]);
     function select(n) {
       if (busy || !rows[n] || n === i) return;
-      if (edit && !needsConfirmation && !restrictedKind(r)) return run(() => save({ next: n }));
+      if (edit && !needsConfirmation && !restrictedKind(r) && editable) return run(() => save({ next: n }));
+      if (job.team && edit) {
+        setReviewError("บันทึกหรือยกเลิกการแก้ไขก่อนเปลี่ยนแถว");
+        return;
+      }
       if (edit) pendingEdits.current[i] = edit;
       move(n);
     }
@@ -1484,6 +1649,18 @@
           ),
         );
     const scheduleInput = () => ({revision:job.revision,execution,date,time,datetime:date + "T" + time,group_name:groupName,business_note:businessNote});
+    effect(() => {
+      if (!job.team || settingsDirty) return;
+      const value = job.price_settings || {execution:"immediate",date:"",time:"00:00"};
+      setExecution(value.execution);
+      setDate(value.date);
+      setTime(value.time);
+      setGroupName(value.group_name || "");
+      setBusinessNote(value.business_note || "");
+    }, [job.team, job.price_settings, settingsDirty]);
+    function updateSettings(setter) {
+      return value => { if (!settingsDirty) settingsRevision.current = job.revision; setSettingsDirty(true); setter(value); };
+    }
     async function previewPriceUpdate() {
       let preview;
       try { preview=await api(base + "price-preview", scheduleInput()); }
@@ -1493,7 +1670,7 @@
     async function submitPriceUpdate() {
       let result;
       try {
-        result=await api(base + "price-submit", {...scheduleInput(),hash:plan.hash,confirmed:true,warning_ack:warningAck,exclude_ack:excludeAck,merge_ack:mergeAck});
+        result=await api(base + "price-submit", {...scheduleInput(),revision:plan.draft_revision??job.revision,hash:plan.hash,confirmed:true,warning_ack:warningAck,exclude_ack:excludeAck,merge_ack:mergeAck});
       } catch(error) {
         if(error.status===409){U("");setPlan(null);setWarningAck(false);setExcludeAck(false);setMergeAck(false);}
         throw error;
@@ -1542,7 +1719,7 @@
       h("span", null, "ทั้งหมด " + rows.length),
       h("span", null, "ตรวจแล้ว " + ready.length),
       h("span", null, "รอตรวจ " + pending.length),
-      h("span", null, "ข้าม " + rows.filter((v) => v.state === "skip").length),
+      h("span", null, "ข้าม " + rows.filter((v) => v.state === "skip" && !waiting(v)).length),
       h("span", null, "บันทึกแล้ว " + saved.length),
       h(
         "span",
@@ -1550,6 +1727,9 @@
         "มีข้อสังเกต " + rows.filter((v) => v.error || v.warning).length,
       ),
     );
+    if (job.team && summary && summary !== "result" && !busy && (summary==="schedule"?plan?.draft_revision:summaryRevision) !== job.revision)
+      return box("card",h("p",{role:"alert"},"ทีมอัปเดตรายการแล้ว กรุณาตรวจสรุปล่าสุดอีกครั้ง"),
+        btn("กลับไปตรวจสอบ",()=>{U("");setPlan(null);}));
     if (summary === "schedule" && plan) return box("card",
       h("h2",{ref:confirmationHeading,tabIndex:-1},cfg.canApprovePrices === false ? "ตรวจสอบก่อนส่งอนุมัติ" : "ตรวจสอบก่อนยืนยัน"),
       h("p",null,modes[plan.type] + " · " + (plan.execution === "scheduled" ? "วันที่เริ่มใช้ราคาใหม่ " + bangkokTime(plan.effective_at) : "ปรับราคาหลังระบบดำเนินการสำเร็จ")),
@@ -1663,8 +1843,18 @@
     const delta = priceDifference(oldPrice,d?.price);
     const warningBaseline = priceMinor(oldPrice || product?.base?.regular_price);
     const warningDelta = priceDifference(oldPrice || product?.base?.regular_price,d?.price);
+    function rowStatus(row, index) {
+      const lease = team.locks[index];
+      const status = row.needs_help ? "ขอให้ช่วยตรวจ" : row.skip_reason === "paused" ? "พักไว้ก่อน" :
+        row.skip_reason === "missing_product" ? "ข้าม · ไม่มีสินค้าในระบบ" :
+        row.state === "draft" && unmatched(row) ? (candidate(index)?.id ? "รอตรวจ · พบสินค้าใกล้เคียง" : "รอตรวจ · ค้นหาสินค้า") :
+        job.mode === "temporary" ? states[row.state] : (validationLabels[validationState(row)] || states[row.state]);
+      return h("td",null, status,
+        lease ? note("กำลังตรวจโดย " + lease.name) : job.team && row.last_editor && note("ล่าสุด · " + row.last_editor),
+        row.error && note(row.error));
+    }
     const selectedCount=selectedRows.length;
-    const selectable = row => ["draft","reviewed"].includes(row.state) && !restrictedKind(row) &&
+    const selectable = row => !job.team && ["draft","reviewed"].includes(row.state) && !restrictedKind(row) &&
       row.method === "SKU" && !!row.product?.id && row.product.sku === row.sku;
     const pageSelection=[...new Set([...selectedRows,...pageRows.filter(({row})=>selectable(row)).map(({index})=>index)])];
     async function applyBulk() {
@@ -1679,7 +1869,24 @@
         box("grow"),
         edit ? "กำลังแก้ไข…" : Object.keys(pendingEdits.current).length ? "มีรายการที่ยังไม่ได้บันทึก" : "บันทึกร่างแล้ว",
         btn("กลับหน้างาน", home, false, busy || !!edit),
+        !job.team && cfg.canApprovePrices && Number(job.actor) === Number(cfg.userId) &&
+          btn("เปิดเป็นงานทีม",()=>setShare(true),false,busy||!!edit||!!Object.keys(pendingEdits.current).length),
       ),
+      share && box("card",
+        h("p",null,"แอดมินที่จัดการราคาได้ทุกคนจะเปิดเอกสารนี้ ตรวจ แก้ไข และยืนยันราคาได้ งานนี้จะอยู่ในรายการงานทีมจนถึงวันหมดอายุเดิม"),
+        box("bar",btn("ยกเลิก",()=>setShare(false),false,busy),
+          settingsDirty && note("บันทึกการตั้งค่าการปรับราคาก่อนเปิดงานทีม"),
+          btn("ยืนยันเปิดงานทีม",()=>run(async()=>{
+            open(await api(base+"team",{revision:job.revision}));
+            setShare(false);
+            setSelectedRows([]);
+            setBulkAction("");
+          }),true,busy||!!edit||settingsDirty))),
+      job.team && box("bar ai-team-status",
+        h("strong",null,"งานทีม · มีข้อสรุปแล้ว "+(rows.length-pending.length)+"/"+rows.length+" แถว"),
+        "ฉันตรวจแล้ว "+ready.filter(row=>Number(row.reviewer)===Number(cfg.userId)).length+" · กำลังตรวจ "+Object.keys(team.locks).length,
+        job.expires && job.expires*1000-Date.now()<86400000 && note("งานจะหมดอายุ "+bangkokTime(job.expires)),
+        team.syncError && h("span",{role:"alert"},"อัปเดตจากทีมไม่สำเร็จ · "+team.syncError)),
       rows.length > 0 && box("review-next",
         h("div", {role:"status"},
           h("strong", null, loadingSuggestions ? "กำลังค้นหาสินค้าในร้าน…" :
@@ -1688,21 +1895,28 @@
             ready.length ? "ตรวจครบแล้ว เปิดสรุปเพื่อตรวจราคาก่อนยืนยัน" : "เลือกรายการในตารางเพื่อกลับมาตรวจอีกครั้ง"),
           pending.length > 0 && note("ตรวจราคาตามลำดับในตาราง หากยังจับคู่ไม่ได้ให้กด “พักไว้ก่อน”")),
         box("bar",
-          firstPending && btn(start ? "เริ่มตรวจรายการที่พบสินค้า" : "ตรวจรายการที่รอ",
-            () => openRow((start || firstPending).index), !ready.length, busy || loadingSuggestions),
+          firstPending && btn(job.team ? "ตรวจแถวว่างถัดไป" : start ? "เริ่มตรวจรายการที่พบสินค้า" : "ตรวจรายการที่รอ",
+            () => openRow((job.team ? nextPending || firstPending : start || firstPending).index), !ready.length, busy || loadingSuggestions),
+          job.team && pending.some(index=>rows[index].skip_reason==="paused") &&
+            btn("ดูแถวที่พักไว้",()=>{F("paused");T("");openRow(pending.find(index=>rows[index].skip_reason==="paused"));},false,busy||!!edit),
+          job.team && rows.some(row=>row.needs_help) &&
+            btn("ดูแถวที่ขอให้ช่วยตรวจ",()=>{F("help");T("");openRow(rows.findIndex(row=>row.needs_help));},false,busy||!!edit),
           btn("ดูสรุป " + ready.length + " รายการ",
-            () => job.mode === "temporary" ? U("confirm") : run(previewPriceUpdate),
-            ready.length > 0, busy || !!edit ||
+            () => job.mode === "temporary" ? (setSummaryRevision(job.revision),U("confirm")) : run(previewPriceUpdate),
+            ready.length > 0, busy || !!edit || (job.team && (pending.length > 0 || settingsDirty || !!Object.keys(team.locks).length || team.held)) ||
               !rows.some(v => ["reviewed", "writing"].includes(v.state)) ||
               (job.mode!=="temporary" && execution==="scheduled" && (!date || !time)), {ref:summaryTrigger})),
-        ready.length > 0 && pending.length > 0 && note("สรุปเฉพาะรายการที่ตรวจแล้ว · ยังรอตรวจ " + pending.length + " รายการ")),
+        ready.length > 0 && pending.length > 0 && note(job.team ? "ตรวจรายการค้างให้ครบก่อนยืนยัน · ยังรอตรวจ " + pending.length + " รายการ" :
+          "สรุปเฉพาะรายการที่ตรวจแล้ว · ยังรอตรวจ " + pending.length + " รายการ")),
 
       job.mode !== "temporary" && box("card ai-schedule-panel",
           h("h2",null,"ตั้งค่าการปรับราคา"),
-          h(ChoiceGroup,{legend:"ราคาใหม่มีผลเมื่อใด?",name:"price-execution",value:execution,onChange:setExecution,choices:executionChoices}),
-          execution==="scheduled" && box("bar",field("วันที่เริ่มใช้ราคาใหม่",date,setDate,{type:"date"}),field("เวลาเริ่มใช้ราคาใหม่",time,setTime,{type:"time"}),note("เวลาประเทศไทย (GMT+7) · 00:00 น. คือเวลาเริ่มต้นของวันที่เลือก · ตั้งล่วงหน้าอย่างน้อย "+(cfg.priceLeadSeconds||60)+" วินาที")),
-          h("details",null,h("summary",null,"ชื่อชุดและหมายเหตุ (ถ้ามี)"),field("ชื่อชุดปรับราคา",groupName,setGroupName,{maxLength:120}),field("หมายเหตุ",businessNote,setBusinessNote,{maxLength:300})),
-          btn("บันทึกการตั้งค่าแบบร่าง",()=>run(async()=>open(await api(base+"price-settings",scheduleInput()))),false,busy||!!edit)),
+          h(ChoiceGroup,{legend:"ราคาใหม่มีผลเมื่อใด?",name:"price-execution",value:execution,onChange:updateSettings(setExecution),choices:executionChoices}),
+          execution==="scheduled" && box("bar",field("วันที่เริ่มใช้ราคาใหม่",date,updateSettings(setDate),{type:"date"}),field("เวลาเริ่มใช้ราคาใหม่",time,updateSettings(setTime),{type:"time"}),note("เวลาประเทศไทย (GMT+7) · 00:00 น. คือเวลาเริ่มต้นของวันที่เลือก · ตั้งล่วงหน้าอย่างน้อย "+(cfg.priceLeadSeconds||60)+" วินาที")),
+          h("details",null,h("summary",null,"ชื่อชุดและหมายเหตุ (ถ้ามี)"),field("ชื่อชุดปรับราคา",groupName,updateSettings(setGroupName),{maxLength:120}),field("หมายเหตุ",businessNote,updateSettings(setBusinessNote),{maxLength:300})),
+          job.team && settingsDirty && settingsRevision.current!==job.revision && note("งานมีการเปลี่ยนแปลง กรุณาตรวจการตั้งค่าล่าสุดก่อนแก้ไขอีกครั้ง"),
+          job.team && settingsDirty && btn("ใช้การตั้งค่าล่าสุด",()=>setSettingsDirty(false),false,busy),
+          btn("บันทึกการตั้งค่าแบบร่าง",()=>run(async()=>{open(await api(base+"price-settings",{...scheduleInput(),revision:job.team?settingsRevision.current:job.revision}));setSettingsDirty(false);}),false,busy||!!edit)),
       rows.some((row) => row.origin === "pdf_table") &&
         note("อ่านจากตาราง PDF โดยตรง " + rows.filter((row) => row.origin === "pdf_table").length + " รายการ" +
           (rows.some((row) => row.origin !== "pdf_table") ? " · รายการอื่นอ่านผ่าน AI" : " · ไม่เรียก AI")),
@@ -1749,7 +1963,15 @@
                     h("span", null, "SKU ", h("strong", null, product.sku || "—")),
                     h("span", null, "Product ID ", h("strong", null, "#" + product.id))),
                   skuDiffers && note("SKU ต่างจากรหัสในเอกสาร โปรดเทียบรุ่นและรายละเอียดก่อนยืนยัน")),
-                canMatch(r) &&
+                job.team && canMatch(r) && !editable && !conflict && box("bar",
+                  team.error ? h("span",{role:"status"},team.error) : blocked(i) ? "กำลังตรวจโดย "+team.locks[i].name :
+                    autoEdit || editingRow === i ? "กำลังเปิดแถว…" : r.needs_help ? "รอทีมช่วยตรวจ" : states[r.state],
+                  team.error ? btn("ลองเปิดอีกครั้ง",team.retry,false,busy) :
+                    !blocked(i) && !autoEdit && editingRow!==i && btn("กลับมาแก้รายการนี้",()=>setEditingRow(i),false,busy)),
+                job.team && r.last_edit && note("แก้ไขล่าสุดโดย "+r.last_editor+" · "+bangkokTime(r.last_edit)),
+                conflict && box("card",h("p",{role:"alert"},"มีการแก้ไขแถวนี้ระหว่างที่คุณเปิดอยู่ · ราคาของคุณ "+money(edit.price)+" · ราคาล่าสุด "+money(r.price)),
+                  btn("ใช้ข้อมูลล่าสุด",()=>{D(null);setChoices(old=>({...old,[i]:null}));setVerified(false);setReason(null);},false,busy)),
+                (job.team ? editable : canMatch(r)) &&
                   h(ProductPicker, {
                     key: i,
                     row: { ...d, product },
@@ -1827,7 +2049,7 @@
                       readOnly: busy,
                     }),
                   ),
-                job.mode === "temporary" &&
+                !job.team && job.mode === "temporary" &&
                   editable &&
                   btn(
                     "ใช้วันที่นี้กับแถวที่ยังไม่มีวันที่ในไฟล์เดียวกัน",
@@ -1880,12 +2102,20 @@
                 reviewError && h("div", {ref: feedback, tabIndex: -1, role: "alert", className: "ai-error"},
                   reviewError, " · ", link(location.href, "โหลดงานล่าสุด")),
                 reviewNotice && h("p", {role:"status",className:"ai-ok"}, reviewNotice),
+                job.team && r.discussion?.length > 0 && box("ai-team-notes",h("strong",null,"ข้อความจากทีม"),
+                  r.discussion.map((item,n)=>h("p",{key:n},item.name+" · "+bangkokTime(item.time)+" · "+item.message))),
+                job.team && editable && h("details",null,h("summary",null,"ขอให้ช่วยตรวจ"),
+                  field("จุดที่อยากให้ทีมช่วยดู",question,setQuestion,{maxLength:300,readOnly:busy}),
+                  btn("ส่งให้ทีมตรวจ",()=>run(()=>save({discuss:true})),false,busy||!!edit||!question.trim())),
                 editable && nextPending && note("รอตรวจถัดไป · " + rowLabel(nextPending)),
                 editable && position < 0 && note("แถวนี้อยู่นอกตัวกรอง เลือกแถวในตารางเพื่อทำต่อ"),
                 editable && box("bar ai-review-actions",
                   btn(busy && lock.current ? "กำลังบันทึกรายการ…" : nextPending ? "ยืนยันรายการนี้และไปต่อ" : "ยืนยันรายการนี้", () => run(() => save({ review: true })), true, busy || !canReview),
                   !selected && btn("ข้าม · ไม่มีสินค้าในระบบ", () => run(() => save({skip:true, missingProduct:true})), false, busy || r.skip_reason === "missing_product"),
-                  btn("พักไว้ก่อน", () => run(() => save({ skip: true })), false, busy)),
+                  btn("พักไว้ก่อน", () => run(() => save({ skip: true })), false, busy),
+                  job.team && r.skip_reason==="paused" && btn("ข้ามรายการนี้",()=>run(()=>save({skip:true,exclude:true})),false,busy),
+                  job.team && edit && btn("บันทึกร่าง",()=>run(()=>save()),false,busy||needsConfirmation||restrictedKind(r))),
+                job.team && edit && btn("ยกเลิกการแก้ไข",()=>{D(null);setVerified(false);setReviewError("");},false,busy),
                 !product?.id && editable && note("ค้นหาด้วยชื่อรุ่นหรือ SKU ในร้าน หากยังไม่แน่ใจให้พักไว้ก่อน"),
               )
             : "ไม่พบสินค้า ลองอ่านหน้าที่มีปัญหาใหม่",
@@ -1899,6 +2129,8 @@
             "": "ทุกสถานะ",
             unmatched: "ยังไม่จับคู่ (" + rows.filter(unmatched).length + ")",
             issues:"ต้องตรวจสอบ",increase:"ราคาเพิ่ม",decrease:"ราคาลด",
+            paused:"พักไว้ก่อน",missing_product:"ไม่มีสินค้าในระบบ",
+            ...(job.team?{active:"กำลังตรวจ",mine:"ฉันตรวจแล้ว",help:"ขอให้ช่วยตรวจ"}:{}),
             ...states,...(job.mode!=="temporary"?validationLabels:{}),
           },"สถานะรายการ"),
           h("label",null,"เรียงตาม",options(rowSort,value=>{setRowSort(value);setRowPage(1);},{source:"ลำดับเอกสาร",ascending:"ส่วนต่างน้อยไปมาก",descending:"ส่วนต่างมากไปน้อย"})),
@@ -1906,7 +2138,7 @@
           cfg.canApprovePrices!==false&&cfg.canRollback &&
             btn(
               "ตรวจสอบการย้อนกลับ",
-              () => U("rollback"),
+              () => {setSummaryRevision(job.revision);U("rollback");},
               false,
               busy ||
                 !!edit ||
@@ -1916,8 +2148,8 @@
         execution==="scheduled"&&note("ราคาเดิมในตารางนี้คือราคาปัจจุบัน · ตรวจสอบสรุปเพื่อดูราคาตามลำดับเวลาที่มีผล"),
         (pageSelection.length > 0 || selectedCount > 0) && box("bar",btn("เลือกแถวบนหน้านี้",()=>setSelectedRows(pageSelection),false,busy||pageSelection.length>50),btn("ล้างการเลือก",()=>setSelectedRows([]),false,busy||!selectedCount),"เลือก "+selectedCount+" / 50 แถว",btn("ตรวจสอบแถวที่เลือก",()=>setBulkAction("bulk-review"),false,busy||!!edit||!selectedCount),btn("ไม่รวมแถวที่เลือก",()=>setBulkAction("bulk-exclude"),false,busy||!!edit||!selectedCount)),
         bulkAction&&box("card",h("p",null,bulkAction==="bulk-review"?"ยืนยันว่าได้ตรวจต้นฉบับและราคาของแถวที่เลือก "+selectedCount+" แถวแล้ว ระบบจะตรวจเฉพาะ SKU ที่จับคู่ชัดเจน":"ยืนยันไม่รวม "+selectedCount+" แถวจากชุดปรับราคา"),box("bar",btn("กลับ",()=>setBulkAction("")),btn("ยืนยันการเลือก",()=>run(applyBulk),true,busy))),
-        !filteredRows.length?note("ไม่พบรายการที่ตรงกับตัวกรอง"):box("scroll",h("table",null,h("thead",null,h("tr",null,["เลือก","สินค้า / SKU","ราคาเดิม (฿)","ราคาใหม่ (฿)","ส่วนต่างราคา (฿)","สถานะ",""].map((title,index)=>h("th",{key:title,scope:"col",className:index>1&&index<5?"ai-price-number":""},title)))),
-          h("tbody",null,pageRows.map(({row:v,index:k,delta})=>h("tr",{key:k, "aria-current": i===k ? "true" : undefined},h("td",null,h("input",{type:"checkbox","aria-label":"เลือกแถว "+(k+1),checked:selectedRows.includes(k),disabled:busy||(!selectedRows.includes(k)&&selectedCount>=50)||!selectable(v),onChange:e=>setSelectedRows(e.target.checked?[...selectedRows,k]:selectedRows.filter(index=>index!==k))})),h("td",null,h("strong",null,rowLabel({row:v,index:k})),note(v.sku),v.product?.id&&note(v.product.name+" · "+v.product.sku)),h("td",{className:"ai-price-number"},formatMinor(priceMinor(baseline(v,job.mode)))),h("td",{className:"ai-price-number"},formatMinor(priceMinor(v.price))),h("td",{className:"ai-price-number "+(delta>0n?"ai-price-increase":delta<0n?"ai-price-decrease":"")},formatMinor(delta,true)),h("td",null,v.skip_reason==="missing_product"?"ข้าม · ไม่มีสินค้าในระบบ":v.state==="draft"&&unmatched(v)?(candidate(k)?.id?"รอตรวจ · พบสินค้าใกล้เคียง":"รอตรวจ · ค้นหาสินค้า"):job.mode==="temporary"?states[v.state]:(validationLabels[validationState(v)]||states[v.state]),v.error&&note(v.error)),h("td",null,h("button",{type:"button","aria-pressed":i===k,disabled:busy,onClick:()=>openRow(k)},i===k?"กำลังตรวจ":"ตรวจสอบ"))))))),
+        !filteredRows.length?note("ไม่พบรายการที่ตรงกับตัวกรอง"):box("scroll",h("table",null,h("thead",null,h("tr",null,[...(job.team?[]:["เลือก"]),"สินค้า / SKU","ราคาเดิม (฿)","ราคาใหม่ (฿)","ส่วนต่างราคา (฿)","สถานะ",""].map((title,index)=>h("th",{key:title,scope:"col",className:index>(job.team?0:1)&&index<(job.team?4:5)?"ai-price-number":""},title)))),
+          h("tbody",null,pageRows.map(({row:v,index:k,delta})=>h("tr",{key:k, "aria-current": i===k ? "true" : undefined},!job.team&&h("td",null,h("input",{type:"checkbox","aria-label":"เลือกแถว "+(k+1),checked:selectedRows.includes(k),disabled:busy||(!selectedRows.includes(k)&&selectedCount>=50)||!selectable(v),onChange:e=>setSelectedRows(e.target.checked?[...selectedRows,k]:selectedRows.filter(index=>index!==k))})),h("td",null,h("strong",null,rowLabel({row:v,index:k})),note(v.sku),v.product?.id&&note(v.product.name+" · "+v.product.sku)),h("td",{className:"ai-price-number"},formatMinor(priceMinor(baseline(v,job.mode)))),h("td",{className:"ai-price-number"},formatMinor(priceMinor(v.price))),h("td",{className:"ai-price-number "+(delta>0n?"ai-price-increase":delta<0n?"ai-price-decrease":"")},formatMinor(delta,true)),rowStatus(v,k),h("td",null,h("button",{type:"button","aria-pressed":i===k,disabled:busy,onClick:()=>openRow(k)},i===k?(job.team&&!editable?"กำลังดู":"กำลังตรวจ"):"ตรวจสอบ"))))))),
         box("bar",btn("ก่อนหน้า",()=>setRowPage(shownPage-1),false,busy||shownPage<=1),"หน้า "+shownPage+" / "+pageCount+" · "+filteredRows.length+" รายการ",btn("ถัดไป",()=>setRowPage(shownPage+1),false,busy||shownPage>=pageCount))),
       ),
     );
@@ -1946,8 +2178,9 @@
   }
   function PriceSourcePreview({jobId,item,api,run,busy}) {
     const [source,setSource]=state(null);
+    const paper = usePaperDrag();
     return h("div",null,btn(source?"ปิดต้นฉบับ":"ดูต้นฉบับ",()=>source?setSource(null):run(async()=>setSource(await api("ai/price-jobs/"+jobId+"/source/"+item.source.page))),false,busy),
-      source&&box("paper",source.image?h("img",{src:source.image,alt:"หน้าต้นฉบับ"}):h("table",null,h("caption",null,source.sheet),h("tbody",null,Object.entries(source.cells||{}).map(([number,cells])=>h("tr",{key:number},h("th",{scope:"row"},number),cells.map((value,index)=>h("td",{key:index,className:Number(number)===item.source.line&&index+1===item.source.col?"ai-hit":""},value))))))));
+      source&&h("div",paper,source.image?h("img",{src:source.image,draggable:false,alt:"หน้าต้นฉบับ"}):h("table",null,h("caption",null,source.sheet),h("tbody",null,Object.entries(source.cells||{}).map(([number,cells])=>h("tr",{key:number},h("th",{scope:"row"},number),cells.map((value,index)=>h("td",{key:index,className:Number(number)===item.source.line&&index+1===item.source.col?"ai-hit":""},value))))))));
   }
   function PriceTimeline({item,api,run,busy}) {
     const [data,setData]=state(null);
@@ -2080,7 +2313,7 @@
         ["completed","partial_success","sync_pending","sync_failed","needs_review"].includes(detail.state)&&detail.items.some(item=>item.state==="applied")&&btn("ย้อนราคากลับ",()=>setOperation("rollback"),false,busy),
         ["partial_success","failed","needs_review"].includes(detail.state)&&detail.items.some(item=>["blocked","failed","pending"].includes(item.state))&&btn("ตรวจสอบรายการเพื่อดำเนินการใหม่",()=>setOperation("retry"),false,busy)),
       detail.can_manage&&detail.state==="needs_review"&&detail.items.some(item=>item.state==="unknown")&&btn("ตรวจผลคำสั่งเดิม",()=>setDecision("reconcile"),false,busy),
-      ["changes_requested","rejected","cancelled"].includes(detail.state)&&Number(detail.creator)===Number(cfg.userId)&&link(cfg.workspaceUrl+"&ai=import&revise=1&draft="+encodeURIComponent(detail.draft_id),"เปิดแบบร่างเพื่อแก้ไข"),
+      ["changes_requested","rejected","cancelled"].includes(detail.state)&&(Number(detail.creator)===Number(cfg.userId)||(detail.snapshot?.team&&detail.can_manage))&&link(cfg.workspaceUrl+"&ai=import&revise=1&draft="+encodeURIComponent(detail.draft_id),"เปิดแบบร่างเพื่อแก้ไข"),
       decision&&box("card",h("h3",{ref:decisionHeading,tabIndex:-1},decision==="cancel"?"ยืนยันการยกเลิกการปรับราคาล่วงหน้า":decision==="rejected"?"ยืนยันปฏิเสธรายการ":decision==="reconcile"?"ตรวจผลการบันทึกราคาเดิม":"ส่งกลับแก้ไข"),field("เหตุผล",reason,setReason),decision==="cancel"&&detail.downstream?.length>0&&h("label",null,h("input",{type:"checkbox",checked:invalidate,onChange:e=>setInvalidate(e.target.checked)})," รับทราบว่าจะส่งรายการที่เกี่ยวข้อง "+detail.downstream.length+" รายการไปตรวจสอบใหม่"),box("bar",btn("กลับ",()=>{setDecision("");heading.current?.focus();}),btn("ยืนยัน",()=>run(()=>action(decision)),true,busy||!reason.trim()||(decision==="cancel"&&detail.downstream?.length>0&&!invalidate)))));
     if(jobs===null) return h("p",{className:"ai-note",role:"status"},busy?"กำลังโหลดรายการ…":"ยังไม่สามารถแสดงรายการได้");
     const found=jobs;

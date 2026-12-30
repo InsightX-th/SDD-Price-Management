@@ -399,6 +399,7 @@ final class PriceUpdates {
                 return new \WP_Error($item->get_error_code(),'แถว '.($index+1).($sku!==''?' · '.$sku:'').' : '.$item->get_error_message(),$data);
             }
             if (!empty($item['noop'])) { $excluded[]=['index'=>$index,'reason'=>'no_change'];continue; }
+            if (!empty($draft['team'])) $item['source']+=array_intersect_key($row,array_flip(['reviewer','reviewedAt','last_editor']));
             if (isset($seen[$item['product_id']])) return self::failure('พบสินค้าซ้ำในรายการที่เลือก');
             $seen[$item['product_id']]=true;$items[]=$item;
         }
@@ -414,6 +415,7 @@ final class PriceUpdates {
             if ($item['warning']!==null) $impact['warnings']++;
         }
         $snapshot['impact']=$impact;
+        if (!empty($draft['team'])) $snapshot['team']=true;
         if (isset($draft['source_job'])) $snapshot+=['source_job'=>$draft['source_job'],'action'=>$draft['action'],'reason'=>$draft['reason'],'source_version'=>$draft['source_version']];
         return $snapshot+['hash'=>hash('sha256',self::json($snapshot))];
     }

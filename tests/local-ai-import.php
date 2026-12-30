@@ -175,6 +175,28 @@ $makeJob=function(int $actor=1,string $state='review')use($job,$store){
     return $copy;
 };
 $first=$makeJob();$second=$makeJob(1,'running');$foreign=$makeJob(98765);
+$legacy=$makeJob();
+$legacy['rows'][]=AIPrices::row(['model'=>'','price'=>'300','kind'=>'fixed'],[],0);
+$legacy['rows'][]=AIPrices::row(['model'=>'','price'=>'400','kind'=>'fixed'],[],0);
+$store->invoke(null,$legacy,'draft',$legacy);
+$shared=$req($legacy,'team');
+$ok($shared['team']&&$shared['expires']===$legacy['expires']&&$shared['rows'][0]['skip_reason']==='missing_product','sharing a legacy draft preserves expiry and exclusions');
+$claim=static function(int $i)use($shared,$req){
+    $row=$shared['rows'][$i];
+    $input=['index'=>$i,'client'=>wp_generate_uuid4(),'row_id'=>$row['row_id'],'row_version'=>$row['row_version']];
+    return $input+$req($shared,'claim',$input);
+};
+$tabA=$claim(1);$tabB=$claim(2);
+$ok($claim(1)['busy']&&isset($tabB['token']),'a second tab can only claim a different row');
+$pause=$tabA+['request_id'=>wp_generate_uuid4(),'skip'=>true,'skip_reason'=>'paused','price'=>'300'];
+$paused=$req($shared,'rows/1',$pause);
+$ok($paused['rows'][1]['skip_reason']==='paused'&&is_wp_error($req($paused,'price-preview')),'paused team rows prevent confirmation');
+$help=$tabB+['request_id'=>wp_generate_uuid4(),'message'=>'ตรวจ SKU'];
+$updated=$req($shared,'discussion',$help);
+$ok($updated['rows'][2]['needs_help']&&$updated['rows'][1]['skip_reason']==='paused','changes to distinct rows merge across draft revisions');
+$ok($req($shared,'discussion',$help)['revision']===$updated['revision'],'duplicate request is idempotent');
+$ok(is_wp_error($req($shared,'rows/1',['request_id'=>wp_generate_uuid4()]+$pause)),'stale lease cannot overwrite a row');
+$ok($delete([$legacy['id']])['deleted']===[$legacy['id']],'team draft is removable after leases release');
 $store->invoke(null,$first,'audit-0-1',['price'=>'4242']);
 $result=$delete([$first['id'],$second['id'],$foreign['id']]);
 $ok(count($result['deleted'])===2&&count($result['failed'])===1,'bulk deletion only deletes owned jobs');
