@@ -40,7 +40,7 @@ $ok(AIPrices::row(['model'=>'','sku'=>'missing-0123','kind'=>'gift','price'=>nul
 $ok(!AIPrices::row(['model'=>'','sku'=>'missing-0123'],[],0)['product'],'unknown SKU');
 $req=function($job,$path,$input=[]){
     $r=new WP_REST_Request('POST','/sdd/v1/ai/imports/'.$job['id'].'/'.$path);
-    $r->set_url_params(['job'=>$job['id']]+($path==='rows/0'?['row'=>0]:['action'=>$path]));
+    $r->set_url_params(['job'=>$job['id']]+(preg_match('~^rows/(\d+)$~D',$path,$row)?['row'=>(int)$row[1]]:['action'=>$path]));
     $r->set_header('Content-Type','application/json');
     $r->set_body(wp_json_encode($input+['revision'=>$job['revision']]));
     return AIImport::handle($r);

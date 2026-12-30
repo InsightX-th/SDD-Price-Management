@@ -231,7 +231,8 @@ final class Writer {
                     }
                 }
                 $temporary = in_array($bundle['source']??null,['temporary_start','temporary_restore'],true);
-                $valid = $pairedError??Policy::validate($validationProduct, $field, $input['value'], $acks,$temporary||$bundleBaseEdit);
+                $scheduledPrice = ($bundle['kind']??'')==='price_update';
+                $valid = $pairedError??Policy::validate($validationProduct, $field, $input['value'], $acks,$temporary||$bundleBaseEdit||$scheduledPrice);
                 if (!$bundle && !is_wp_error($valid) && in_array($field,['regular_price','sale_price'],true)
                     && !in_array('large_change',$acks,true)
                     && Policy::priceWarning($values[$field],$input['value'],$field==='sale_price'?$values['regular_price']:'')) {

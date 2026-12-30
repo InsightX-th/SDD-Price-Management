@@ -120,6 +120,10 @@ final class Policy {
     public static function supportsBundlePromotion(\WC_Product $p): bool {
         return $p->is_type('bundle') && $p instanceof \WC_Product_Bundle;
     }
+    public static function bundlePriceMode(\WC_Product $p): ?string {
+        if (!self::supportsBundlePromotion($p)) return null;
+        return $p->contains('priced_individually') ? 'individual' : 'base';
+    }
     public static function fieldReasons(\WC_Product $p, string $field, bool $allowBundlePrice = false): array {
         $reasons = self::globalReasons();
         if (!$p->is_type(['simple','variation']) && !($allowBundlePrice && in_array($field,['regular_price','sale_price'],true) && self::supportsBundlePromotion($p))) {

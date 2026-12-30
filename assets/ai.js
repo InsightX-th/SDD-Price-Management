@@ -1206,6 +1206,7 @@
                 },
               },
               h("strong", null, p.name),
+              p.bundle && h("span", null, "สินค้าชุด · แก้ราคาฐานของชุด"),
               p.variation && h("span", null, p.variation),
               h(
                 "span",
@@ -1215,7 +1216,7 @@
                   " · #" +
                   p.id +
                   " · " +
-                  money(p.current),
+                  (p.bundle ? "ราคาฐาน " : "") + money(p.current),
               ),
               h("b", null, reason || (current ? "เลือกสินค้าที่แนะนำ" : "เลือกสินค้านี้")),
             );
@@ -1321,7 +1322,7 @@
       [progress, P] = state(""),
       [query, T] = state("");
     const [suggestions, setSuggestions] = state({});
-    const needsSearch = row => row.state === "draft" && !row.product?.id && row.model;
+    const needsSearch = row => row.state === "draft" && !row.product?.id && (row.model || row.sku);
     const [loadingSuggestions, setLoadingSuggestions] = state(job.rows.some(needsSearch));
     const [searchError, setSearchError] = state("");
     const [verified, setVerified] = state(false);
@@ -1371,7 +1372,7 @@
     const conflict = job.team && edit && edit.row_version !== r?.row_version;
     const editable = r && canMatch(r) && (!job.team || (team.held && !conflict));
     const skuDiffers = !!(product?.id && d?.sku && product.sku !== d.sku);
-    const needsConfirmation = !!(d && product?.id && (restrictedKind(r) || product.id !== r.product?.id || (skuDiffers && !r.remap_reason)));
+    const needsConfirmation = !!(d && product?.id && (product.bundle || restrictedKind(r) || product.id !== r.product?.id || (skuDiffers && !r.remap_reason)));
     const remapReason = reason ?? (skuDiffers && product.id === r.product?.id && r.remap_reason
       ? r.remap_reason
       : "จับคู่ตามรุ่น " + (d?.model || d?.sku || "") + " · รหัสในเอกสาร " + (d?.sku || "") + " · SKU ในร้าน " + (product?.sku || "—"));
@@ -1734,6 +1735,7 @@
       h("h2",{ref:confirmationHeading,tabIndex:-1},cfg.canApprovePrices === false ? "ตรวจสอบก่อนส่งอนุมัติ" : "ตรวจสอบก่อนยืนยัน"),
       h("p",null,modes[plan.type] + " · " + (plan.execution === "scheduled" ? "วันที่เริ่มใช้ราคาใหม่ " + bangkokTime(plan.effective_at) : "ปรับราคาหลังระบบดำเนินการสำเร็จ")),
       h("p",null,"พร้อมปรับราคา " + plan.items.length + " รายการ · ราคาไม่เปลี่ยน "+plan.excluded.filter(row=>row.reason==="no_change").length+" · ไม่รวม/ข้าม "+plan.excluded.filter(row=>row.reason!=="no_change").length+" รายการ · คำเตือน "+plan.items.filter(item=>item.warning).length),
+      plan.items.some(item=>item.source?.bundle)&&note("สินค้าชุดใช้ราคาฐานในการปรับราคา ส่วนประกอบที่คิดราคาแยกจะบวกเพิ่มในยอดขายรวม"),
       plan.impact&&note("ราคาเพิ่ม "+plan.impact.increase+" · ราคาลด "+plan.impact.decrease+" · เพิ่ม/ลบราคาโปร "+plan.impact.sale_add_remove+" · ราคาขายจริงคงเดิม "+plan.impact.selling_unchanged+" รายการ"),
       h("details",{open:plan.items.length<=10},h("summary",null,"ดูรายการที่จะปรับราคา ("+plan.items.length+")"),h(PriceItems,{items:plan.items,api,run,busy})),
       plan.excluded.length>0&&h("details",null,h("summary",null,"ดูรายการที่ไม่ถูกปรับราคา"),h("ul",null,plan.excluded.map(row=>h("li",{key:row.index},"แถว "+(row.index+1)+" · "+exclusionLabel(row.reason))))),
@@ -1802,7 +1804,7 @@
                 return h(
                   "tr",
                   { key: index },
-                  h("td", null, v.product?.name || v.model),
+                  h("td", null, v.product?.name || v.model, v.product?.bundle && note("ราคาฐานของชุด")),
                   h("td", null, v.ai),
                   h("td", { className: "ai-price-number" }, formatMinor(priceMinor(previous))),
                   h("td", { className: "ai-price-number" }, formatMinor(priceMinor(next))),
@@ -1814,7 +1816,7 @@
                     v.promotion && " · " + v.promotion,
                     job.mode === "temporary" &&
                       note(
-                        v.start + " — " + v.end + " · หลังจบประมาณ " + after(v),
+                        v.start + " — " + v.end + (v.product?.bundle ? " · ราคาฐานหลังจบประมาณ " : " · หลังจบประมาณ ") + after(v),
                       ),
                     v.op && note(v.op),
                   ),
@@ -1854,7 +1856,7 @@
         row.error && note(row.error));
     }
     const selectedCount=selectedRows.length;
-    const selectable = row => !job.team && ["draft","reviewed"].includes(row.state) && !restrictedKind(row) &&
+    const selectable = row => !job.team && !row.product?.bundle && ["draft","reviewed"].includes(row.state) && !restrictedKind(row) &&
       row.method === "SKU" && !!row.product?.id && row.product.sku === row.sku;
     const pageSelection=[...new Set([...selectedRows,...pageRows.filter(({row})=>selectable(row)).map(({index})=>index)])];
     async function applyBulk() {
@@ -1956,13 +1958,16 @@
                   box("bar",
                     h("strong", null, selected ? "สินค้าที่เลือก" : "สินค้าที่ระบบแนะนำ"),
                     h("span", {className:"ai-product-status"},
-                      reviewed ? states[d.state] : selected ? "รอตรวจราคา" : "ยังไม่ได้ยืนยันการจับคู่")),
+                      product.bundle ? "สินค้าชุด · "+(reviewed ? states[d.state] : "ราคาฐาน") : reviewed ? states[d.state] : selected ? "รอตรวจราคา" : "ยังไม่ได้ยืนยันการจับคู่")),
                   h("strong", {className:"ai-product-title"}, product.name),
                   product.variation && h("div", {className:"ai-product-variant"}, product.variation),
                   box("bar ai-product-ids",
                     h("span", null, "SKU ", h("strong", null, product.sku || "—")),
                     h("span", null, "Product ID ", h("strong", null, "#" + product.id))),
-                  skuDiffers && note("SKU ต่างจากรหัสในเอกสาร โปรดเทียบรุ่นและรายละเอียดก่อนยืนยัน")),
+                  skuDiffers && note("SKU ต่างจากรหัสในเอกสาร โปรดเทียบรุ่นและรายละเอียดก่อนยืนยัน"),
+                  product.bundle && note(product.bundle==="individual" ?
+                    "แก้เฉพาะราคาฐานของชุด ราคาขายรวมจะบวกส่วนประกอบที่คิดราคาแยก" :
+                    "แก้เฉพาะราคาฐานของชุด")),
                 job.team && canMatch(r) && !editable && !conflict && box("bar",
                   team.error ? h("span",{role:"status"},team.error) : blocked(i) ? "กำลังตรวจโดย "+team.locks[i].name :
                     autoEdit || editingRow === i ? "กำลังเปิดแถว…" : r.needs_help ? "รอทีมช่วยตรวจ" : states[r.state],
@@ -1988,12 +1993,12 @@
                   "prices",
                   box(
                     "value",
-                    "ราคาบนเว็บ",
+                    product?.bundle ? "ราคาฐานของชุด" : "ราคาบนเว็บ",
                     h("strong", null, money(product?.current)),
                   ),
                   box(
                     "value",
-                    "ราคาปกติ",
+                    product?.bundle ? "ราคาปกติของชุด" : "ราคาปกติ",
                     h("strong", null, money(product?.base?.regular_price)),
                   ),
                   box(
@@ -2007,7 +2012,7 @@
                   ),
                 ),
                 field(
-                  "ราคาที่จะปรับ (บาท)",
+                  product?.bundle ? "ราคาฐานใหม่ของชุด (บาท)" : "ราคาที่จะปรับ (บาท)",
                   d.price,
                   (price) => change({ price }),
                   {
@@ -2093,8 +2098,10 @@
                   h("label", {className:"ai-kind-confirm"},
                     h("input", {type:"checkbox", checked:verified, disabled:busy,
                       onChange:e=>setVerified(e.target.checked)}),
-                    " ยืนยันว่าเป็นสินค้าเดียวกัน และราคา " + money(d.price) +
-                    " ใช้ขายสินค้านี้ได้โดยไม่มีเงื่อนไขเพิ่มเติม"),
+                    product.bundle ? " ยืนยันว่าเป็นสินค้าชุดเดียวกัน และ"+(d.remove_sale ? "ต้องการลบราคาโปรของชุด" :
+                      "ราคา "+money(d.price)+" เป็นราคาฐานของชุดตามเอกสาร") :
+                      " ยืนยันว่าเป็นสินค้าเดียวกัน และราคา " + money(d.price) +
+                      " ใช้ขายสินค้านี้ได้โดยไม่มีเงื่อนไขเพิ่มเติม"),
                   skuDiffers && h("details", null,
                     h("summary", null, "เหตุผลที่ SKU ต่างกัน · แก้ไขได้"),
                     field("เหตุผลเมื่อเลือก SKU ต่างจากเอกสาร", remapReason, setReason, {maxLength:300,readOnly:busy})),
@@ -2111,7 +2118,7 @@
                 editable && position < 0 && note("แถวนี้อยู่นอกตัวกรอง เลือกแถวในตารางเพื่อทำต่อ"),
                 editable && box("bar ai-review-actions",
                   btn(busy && lock.current ? "กำลังบันทึกรายการ…" : nextPending ? "ยืนยันรายการนี้และไปต่อ" : "ยืนยันรายการนี้", () => run(() => save({ review: true })), true, busy || !canReview),
-                  !selected && btn("ข้าม · ไม่มีสินค้าในระบบ", () => run(() => save({skip:true, missingProduct:true})), false, busy || r.skip_reason === "missing_product"),
+                  !selected && !product?.bundle && btn("ข้าม · ไม่มีสินค้าในระบบ", () => run(() => save({skip:true, missingProduct:true})), false, busy || r.skip_reason === "missing_product"),
                   btn("พักไว้ก่อน", () => run(() => save({ skip: true })), false, busy),
                   job.team && r.skip_reason==="paused" && btn("ข้ามรายการนี้",()=>run(()=>save({skip:true,exclude:true})),false,busy),
                   job.team && edit && btn("บันทึกร่าง",()=>run(()=>save()),false,busy||needsConfirmation||restrictedKind(r))),
@@ -2199,9 +2206,9 @@
           h("td",{className:"ai-price-number "+(delta>0n?"ai-price-increase":delta<0n?"ai-price-decrease":"")},formatMinor(delta,true)),
           h("td",null,item.state?({pending:"รอดำเนินการ",applied:"ปรับราคาแล้ว",blocked:"ไม่ได้ปรับราคา",failed:"ดำเนินการไม่สำเร็จ",unknown:"ต้องตรวจผล",cancelled:"ยกเลิก",superseded:"รวมกับรายการใหม่"}[item.state]||item.state):item.warning?"ต้องยืนยันคำเตือน":"พร้อม",
             item.sync_state&&item.sync_state!=="not_required"&&note(({pending:"รออัปเดตหน้าร้าน",accepted:"แคชรับคำขอแล้ว",failed:"อัปเดตหน้าร้านไม่สำเร็จ",unverified:"ยังไม่ยืนยันหน้าร้าน",unavailable:"ยังตรวจสถานะหน้าร้านไม่ได้"})[item.sync_state]),
-            item.warning?.percent&&note("ราคาเปลี่ยนถึงเกณฑ์ "+item.warning.percent+"%"),item.warning?.below_cost&&note("ราคาขายต่ำกว่าต้นทุน"),item.warning?.missing_cost&&note("ไม่มีข้อมูลต้นทุนที่ใช้คำนวณได้ตามกฎของร้าน"),item.warning?.source&&note(item.warning.source),item.result?.message&&note(item.result.message),
+            item.warning?.percent&&note("ราคาเปลี่ยนถึงเกณฑ์ "+item.warning.percent+"%"),item.warning?.below_cost&&note("ราคาขายต่ำกว่าต้นทุน"),item.warning?.missing_cost&&note("ไม่มีข้อมูลต้นทุนที่ใช้คำนวณได้ตามกฎของร้าน"),item.warning?.bundle&&note(item.warning.bundle==="individual"?"ราคาฐานของชุด · มีส่วนประกอบคิดราคาแยก":"ราคาฐานของชุด"),item.warning?.source&&note(item.warning.source),item.result?.message&&note(item.result.message),
             item.same_time_partner&&note("รวมการปรับราคาอีกประเภทจากรายการที่ตั้งไว้เวลาเดียวกัน"),
-            h("details",null,h("summary",null,"รายละเอียด"),note("ราคาขายจริงก่อน → หลัง "+money(item.selling_before)+" → "+money(item.selling_after)),
+            h("details",null,h("summary",null,"รายละเอียด"),note((item.source?.bundle?"ราคาฐานก่อน → หลัง ":"ราคาขายจริงก่อน → หลัง ")+money(item.selling_before)+" → "+money(item.selling_after)),
               item.field==="regular_price"&&item.target.sale_price!==item.base.sale_price&&note("ราคาโปรถาวรที่เชื่อมโยง "+money(item.base.sale_price)+" → "+money(item.target.sale_price)),
               item.field==="sale_price"&&item.target.regular_price!==item.base.regular_price&&note("ราคาปกติที่เชื่อมโยง "+money(item.base.regular_price)+" → "+money(item.target.regular_price)),
               item.same_time_partner&&note("รายการเดิม "+item.same_time_partner.job_id+" · "+money(item.same_time_partner.price)),

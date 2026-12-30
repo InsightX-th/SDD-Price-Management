@@ -12,6 +12,28 @@ $draft=static function($product,$type,$price){$row=AIPrices::row(['sku'=>$produc
 $submit=static function($d,$input){$preview=result(PriceUpdates::preview($d,$input));return result(PriceUpdates::submit($d,$input+['hash'=>$preview['hash'],'confirmed'=>true,'warning_ack'=>true,'exclude_ack'=>true]));};
 $now=\time();$date=(new DateTimeImmutable('@'.($now+180)))->setTimezone(new DateTimeZone('Asia/Bangkok'))->format('Y-m-d\TH:i');
 $scheduled=['execution'=>'scheduled','datetime'=>$date];
+if (class_exists(WC_Product_Bundle::class)) {
+    $component=$make();
+    $bundle=new WC_Product_Bundle();
+    $bundle->set_name('Bundle fixture '.wp_generate_uuid4());
+    $bundle->set_sku('bundle-'.wp_generate_uuid4());
+    $bundle->set_regular_price('1500');
+    $bundle->set_bundled_data_items([['product_id'=>$component->get_id(),'meta_data'=>['priced_individually'=>'yes','quantity_min'=>1,'quantity_max'=>1]]]);
+    $id=$bundle->save();
+    $row=AIPrices::row(['sku'=>$bundle->get_sku(),'price'=>'1600','kind'=>'fixed'],[],0);
+    check($row['product']['bundle']==='individual'&&AIPrices::search('#'.$id)['items'][0]['id']===$id,'bundle available by SKU and ID');
+    $job=['id'=>wp_generate_uuid4(),'revision'=>1,'actor'=>1,'mode'=>'regular','name'=>'Bundle test','state'=>'review','rows'=>[$row]];
+    $input=['product'=>$id,'price'=>'1600','review'=>true];
+    $rejected=false;
+    try { AIPrices::edit($job,0,$input); } catch (RuntimeException $e) { $rejected=true; }
+    check($rejected&&$job['rows'][0]['state']==='draft','bundle requires explicit base price confirmation');
+    AIPrices::edit($job,0,$input+['confirm_match'=>true,'expected_product'=>$row['product']]);
+    $preview=result(PriceUpdates::preview($job,['execution'=>'immediate']));
+    check($preview['items'][0]['warning']['bundle']==='individual'&&$preview['items'][0]['margin']===null,'bundle warning and no component margin');
+    $saved=$submit($job,['execution'=>'immediate']);
+    PriceUpdates::work($saved['id']);
+    check(Writer::fresh($id)->get_regular_price('edit')==='1600'&&Writer::fresh($component->get_id())->get_price('edit')==='1000','only the bundle base price changes');
+}
 check(PriceUpdates::effectiveAt('2026-12-30T00:00',strtotime('2026-12-22 UTC'))===strtotime('2026-12-29T17:00:00Z'),'Bangkok midnight exact UTC');
 check(is_wp_error(PriceUpdates::effectiveAt('2026-02-30T00:00',$now)),'invalid date rejected');
 $p=$make();$job=$submit($draft($p,'regular','1200'),$scheduled);check($job['state']==='scheduled','scheduled durable');

@@ -1,8 +1,9 @@
 # SoundDD Stock & Price
 
-รุ่นเสถียร **0.10.0** ให้แอดมินตรวจ Price List ร่วมกันในร่างเดียว เปิดงานทีมจากไฟล์ที่อัปโหลดไว้แล้ว และลากพรีวิวเพื่อเลื่อนดูเอกสาร
+รุ่นเสถียร **0.10.1** เพิ่มการค้นหาและแก้ราคาฐานของสินค้าชุด WooCommerce Product Bundles ใน AI Price Import
 
-- [รายละเอียดรุ่น 0.10.0](docs/releases/0.10.0.md) · [คู่มือติดตั้งและทดสอบ Gateway](docs/ai-gateway-user-guide.md)
+- [รายละเอียดรุ่น 0.10.1](docs/releases/0.10.1.md) · [คู่มือติดตั้งและทดสอบ Gateway](docs/ai-gateway-user-guide.md)
+- [รายละเอียดรุ่น 0.10.0](docs/releases/0.10.0.md)
 - [รายละเอียดรุ่น 0.9.0](docs/releases/0.9.0.md)
 - [รุ่นทดสอบ 0.9.0-rc.1](docs/releases/0.9.0-rc.1.md)
 - [รายละเอียดรุ่น 0.8.2](docs/releases/0.8.2.md)

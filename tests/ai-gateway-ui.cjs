@@ -27,6 +27,32 @@ const nodes = tree => !tree || typeof tree !== "object" ? [] : [tree, ...tree.ch
 const text = tree => !tree ? "" : typeof tree === "object" ? tree.children.map(text).join(" ") : String(tree);
 const settings = { enabled: true, transport: "gateway", model: "fixture", has_key: false, ocr: true };
 const state = { paired: true, online: true, ready: true, ai_online: true, name: "Test Mac", download: "/gateway.dmg", history: [] };
+test("Bundle matches require an explicit base price confirmation before review", async () => {
+  const product = { id:90159, name:"BOSE L1 PRO8", sku:"BOSE-L1-PRO8", bundle:"individual",
+    current:"55000", base:{regular_price:"55000",sale_price:"",sale_dates:"|"} };
+  const row = {model:product.name,sku:product.sku,kind:"fixed",price:"50000",state:"draft",product};
+  const job = {id:"fixture",mode:"regular",rows:[row],pages:[{state:"ok"}]};
+  let saved;
+  const values=[], refs=[];
+  const view = () => render("Review", values, {
+    job, cfg:{canApprovePrices:true}, run:task=>task(), open:()=>{}, api:async (path,input)=>{
+      saved=input;
+      return {...job,rows:[{...row,state:"reviewed"}]};
+    }
+  }, refs);
+  const button = () => nodes(view()).find(node=>node.type==="button" && text(node)==="ยืนยันรายการนี้");
+  assert.match(text(view()),/ส่วนประกอบที่คิดราคาแยก/);
+  assert.ok(nodes(view()).some(node=>node.props.className==="ai-price" && !node.props.disabled));
+  assert.equal(button().props.disabled,true);
+  const label=nodes(view()).find(node=>node.props.className==="ai-kind-confirm");
+  label.children[0].props.onChange({target:{checked:true}});
+  assert.equal(button().props.disabled,false);
+  await button().props.onClick();
+  assert.equal(saved.product,product.id);
+  assert.equal(saved.confirm_match,true);
+  assert.equal(saved.expected_product.bundle,"individual");
+  assert.equal(saved.review,true);
+});
 test("Review advances in table order, including unmatched rows, without wrapping", async () => {
   const rows = ["A", "B", "C"].map((model, index) => ({
     model, sku: model, state: "draft", kind: "fixed", price: "100",

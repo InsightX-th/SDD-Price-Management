@@ -4,9 +4,13 @@ namespace SDD;
 
 final class AIPrices {
     private static function product(int $id):array {
-        if (!$id||!PriceAccess::product($id)||!($p=Writer::fresh($id))||!$p->is_type(['simple','variation'])) return [];
-        return ['id'=>$id,'name'=>$p->get_name(),'sku'=>$p->get_sku(),'current'=>$p->get_price(),
+        if (!$id||!PriceAccess::product($id)||!($p=Writer::fresh($id))) return [];
+        $bundle=Policy::bundlePriceMode($p);
+        if (!$bundle&&!$p->is_type(['simple','variation'])) return [];
+        $item=['id'=>$id,'name'=>$p->get_name(),'sku'=>$p->get_sku(),'current'=>$p->get_price($bundle?'edit':'view'),
             'base'=>TemporarySales::snapshot($p),'blocked'=>TemporarySales::openPlan($id)];
+        if ($bundle) $item['bundle']=$bundle;
+        return $item;
     }
     private static function candidate(int $id):array {
         $item=self::product($id);
@@ -41,8 +45,10 @@ final class AIPrices {
               LEFT JOIN $lookup l ON l.product_id=p.ID LEFT JOIN $lookup pl ON pl.product_id=parent.ID
               WHERE p.post_type IN ('product','product_variation') AND p.post_status='publish'
               AND (p.ID=%d OR parent.ID=%d OR ($where))$scope
-              ORDER BY (p.ID=%d) DESC,(l.sku=%s) DESC,(p.post_title=%s) DESC,p.ID LIMIT %d OFFSET %d";
-        $ids=$wpdb->get_col($wpdb->prepare($sql,array_merge($args,$scopeArgs,[$id,$q,$q,$limit+1,$offset])));
+              ORDER BY (p.ID=%d) DESC,(l.sku=%s) DESC,(p.post_title=%s) DESC,
+                (p.post_title LIKE %s) DESC,p.ID LIMIT %d OFFSET %d";
+        $prefix=$wpdb->esc_like($q).'%';
+        $ids=$wpdb->get_col($wpdb->prepare($sql,array_merge($args,$scopeArgs,[$id,$q,$q,$prefix,$limit+1,$offset])));
         if ($wpdb->last_error) throw new \RuntimeException('ค้นหาไม่สำเร็จ กรุณาลองอีกครั้ง');
         $items=[];
         foreach(array_slice($ids,0,$limit) as $candidate){
@@ -58,8 +64,9 @@ final class AIPrices {
     public static function suggestions(array $job,int $offset):array {
         $matches=[];$models=[];
         foreach (array_slice($job['rows'],$offset,50,true) as $index=>$row) {
-            if ($row['state']!=='draft'||!empty($row['product']['id'])||empty($row['model'])) continue;
-            $model=$row['model'];
+            if ($row['state']!=='draft'||!empty($row['product']['id'])) continue;
+            $model=($row['model']??'')?:($row['sku']??'');
+            if ($model==='') continue;
             if (!isset($models[$model])) {
                 $ids=TemporarySales::modelMatches($model,PriceAccess::manage());
                 $models[$model]=array_values(array_filter(array_map([self::class,'candidate'],$ids)));
@@ -151,7 +158,7 @@ final class AIPrices {
             if ($base['sale_dates']!=='|') return 'พบราคาโปรที่มีวันเวลา กรุณาตรวจสอบก่อน';
             $p=clone $p;$p->set_sale_price($r['linked_sale']);
         }
-        $valid=Policy::validate($p,$field,$price,['price_change','expired_schedule']);
+        $valid=Policy::validate($p,$field,$price,['price_change','expired_schedule'],!empty($r['product']['bundle']));
         if (is_wp_error($valid)&&$valid->get_error_code()==='price_relation'&&!empty($r['scheduled_review'])) return '';
         return is_wp_error($valid)?$valid->get_error_message():'';
     }
@@ -171,6 +178,9 @@ final class AIPrices {
         $old=$r['product'];
         $selected=self::product($id);
         $singleReview=($in['confirm_match']??false)===true&&($in['review']??false)===true;
+        if (!empty($selected['bundle'])&&!empty($in['review'])&&!$singleReview) {
+            throw new \RuntimeException('กรุณายืนยันราคาฐานของสินค้าชุดก่อนตรวจรายการ');
+        }
         if ($singleReview) {
             $expected=$in['expected_product']??null;
             // Candidate labels are display-only and are excluded from the price snapshot.

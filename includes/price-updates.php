@@ -293,6 +293,8 @@ final class PriceUpdates {
         return intdiv($gross,$divisor)*$scale+intdiv(($gross%$divisor)*$scale+intdiv($divisor,2),$divisor);
     }
     private static function margin(\WC_Product $p,array $base,array $target):?array {
+        // A bundle's base price alone is not comparable to its component costs.
+        if (Policy::supportsBundlePromotion($p)) return null;
         // WooCommerce's public COGS getter uses floats. Read its canonical decimal meta only
         // when enabled, no cost filters override it, and the operator confirms comparable net basis.
         if (!self::rules()['cost_basis_confirmed']||get_option('woocommerce_feature_cost_of_goods_sold_enabled')!=='yes'||has_filter('woocommerce_load_product_cogs_value')||has_filter('woocommerce_get_product_cogs_total_value')) return null;
@@ -312,7 +314,11 @@ final class PriceUpdates {
     private static function item(array $row,string $field,int $at,string $ignoreJob=''):array|\WP_Error {
         $id=(int)($row['product']['id']??0);$value=$row['price']??null;
         $remove=$field==='sale_price'&&!empty($row['remove_sale'])&&$value==='';
-        if (!PriceAccess::product($id)||!($product=Writer::fresh($id))||!$product->is_type(['simple','variation'])||(!$remove&&(!Policy::integer($value)||$value==='0'))) return self::failure('สินค้าไม่สามารถเข้าถึงได้หรือราคาไม่ถูกต้อง');
+        if (!PriceAccess::product($id)||!($product=Writer::fresh($id))||(!$remove&&(!Policy::integer($value)||$value==='0'))) return self::failure('สินค้าไม่สามารถเข้าถึงได้หรือราคาไม่ถูกต้อง');
+        $bundle=Policy::bundlePriceMode($product);
+        if ((!$bundle&&!$product->is_type(['simple','variation']))||$bundle!==($row['product']['bundle']??$row['bundle']??null)) {
+            return self::failure('ประเภทสินค้าหรือวิธีคิดราคาชุดเปลี่ยน กรุณาตรวจสอบรายการใหม่');
+        }
         if (TemporarySales::openPlan($id)||Policy::schedule($product)['state']!=='none') return self::failure('พบแผนโปรเดิมที่ต้องตรวจสอบก่อน');
         global $wpdb;
         $pendingExternal=$wpdb->get_var($wpdb->prepare('SELECT id FROM '.Schema::table('external_observations')." WHERE product_id=%d AND event_id IS NULL AND field IN ('regular_price','sale_price','sale_dates') LIMIT 1",$id));
@@ -351,7 +357,7 @@ final class PriceUpdates {
             $target[$partner['field']]=$partner['price'];
             if ($partner['field']==='sale_price') $clone->set_sale_price($partner['price']);else $clone->set_regular_price($partner['price']);
         }
-        $valid=Policy::validate($clone,$field,$value,['price_change','expired_schedule']);
+        $valid=Policy::validate($clone,$field,$value,['price_change','expired_schedule'],$bundle!==null);
         if (is_wp_error($valid)) return $valid;
         if ($target===$base) return ['noop'=>true,'product_id'=>$id];
         $afterRevisions=$projected;
@@ -375,10 +381,14 @@ final class PriceUpdates {
             if (self::rules()['below_cost']==='block') return self::failure('ราคาใหม่ต่ำกว่าต้นทุนตามกฎของร้าน');
             $warning=($warning??[])+['below_cost'=>true];
         }
+        if ($bundle) {
+            $row['bundle']=$bundle;
+            $warning=($warning??[])+['bundle'=>$bundle];
+        }
         if (!empty($row['warning'])) $warning=($warning??[])+['source'=>mb_substr((string)$row['warning'],0,500)];
         return ['product_id'=>$id,'name'=>$product->get_name(),'sku'=>$product->get_sku(),'field'=>$field,'base'=>$base,'current'=>$current,'current_revisions'=>$revisions,'revisions'=>$projected,'after_revisions'=>$afterRevisions,'target'=>$target,'dependencies'=>$dependencies,'same_time_partner'=>$partner,
             'difference'=>$difference,'selling_before'=>self::selling($base),'selling_after'=>self::selling($target),'warning'=>$warning,'margin'=>$margin,
-            'source'=>array_intersect_key($row,array_flip(['page','line','col','sku','model','ai','origin','method','remap_reason','remove_sale','linked_sale','linked_regular','warning','duplicates']))];
+            'source'=>array_intersect_key($row,array_flip(['page','line','col','sku','model','ai','origin','method','remap_reason','remove_sale','linked_sale','linked_regular','warning','duplicates','bundle']))];
     }
     public static function preview(array $draft,array $input):array|\WP_Error {
         if (!self::ready()||!PriceAccess::prepare()) return self::failure('ระบบจัดการราคายังไม่พร้อม','price_updates_unavailable',503);
@@ -411,7 +421,7 @@ final class PriceUpdates {
         foreach ($items as $item) {
             $delta=$item['difference'];
             $impact[$delta===null?'sale_add_remove':((int)$delta>0?'increase':((int)$delta<0?'decrease':'same_amount'))]++;
-            if ($item['selling_before']===$item['selling_after']) $impact['selling_unchanged']++;
+            if (empty($item['source']['bundle'])&&$item['selling_before']===$item['selling_after']) $impact['selling_unchanged']++;
             if ($item['warning']!==null) $impact['warnings']++;
         }
         $snapshot['impact']=$impact;
@@ -847,7 +857,10 @@ final class PriceUpdates {
                     foreach (self::active($productId) as $reservation) {
                         $item=json_decode($reservation['payload'],true);
                         if ($item['base']!==$base||$item['revisions']!==$revs) {$valid=false;break;}
-                        if ($reservation['job_id']===$id) {if(self::margin($p,$base,$item['target'])!==($item['margin']??null))$valid=false;break;}
+                        if ($reservation['job_id']===$id) {
+                            if (Policy::bundlePriceMode($p)!==($item['source']['bundle']??null)||self::margin($p,$base,$item['target'])!==($item['margin']??null)) $valid=false;
+                            break;
+                        }
                         $base=$item['target'];$revs=$item['after_revisions'];
                     }
                 }
@@ -886,7 +899,9 @@ final class PriceUpdates {
                     $result=Writer::transition($productId,['operation_id'=>$row['id'],'field'=>$field,'value'=>$item['target'][$field],'base_value'=>$item['base'][$field],'base_revision'=>$item['revisions'][$field],'acknowledgements'=>['price_change','large_change','expired_schedule'],'reason'=>'Price import '.$id],
                         ['expected'=>$item['base'],'revisions'=>$item['revisions'],'target'=>$target,'promotion'=>'price_update','source'=>'price_update','kind'=>'price_update',
                          'guard'=>static function(\WC_Product $latest)use($productId,$item,$snapshot){
-                             return PriceAccess::manage()&&!TemporarySales::openPlan($productId)&&($snapshot['rules']??null)===self::rules()&&self::margin($latest,$item['base'],$item['target'])===($item['margin']??null)?true:self::failure('สิทธิ์ ต้นทุน กฎราคา หรือโปรเดิมเปลี่ยน กรุณาตรวจสอบ');
+                             return PriceAccess::manage()&&!TemporarySales::openPlan($productId)&&($snapshot['rules']??null)===self::rules()&&
+                                 Policy::bundlePriceMode($latest)===($item['source']['bundle']??null)&&
+                                 self::margin($latest,$item['base'],$item['target'])===($item['margin']??null)?true:self::failure('สิทธิ์ ต้นทุน กฎราคา วิธีคิดราคาชุด หรือโปรเดิมเปลี่ยน กรุณาตรวจสอบ');
                          },
                          'record'=>static function()use($items,$row,$id){self::update($items,['state'=>'applied','reserved'=>null,'committed_at'=>time()],['id'=>$row['id'],'state'=>'pending']);self::audit($id,'price_committed',['operation_id'=>$row['id'],'product_id'=>(int)$row['product_id'],'executor'=>'price_schedule_worker']);}]);
                     if (!Writer::holdsLock(self::lockName('reservation'))||!Writer::holdsLock(self::lockName($id))) {self::enqueue($id,time()+2);return;}
